@@ -3750,7 +3750,7 @@ class PaperScriptApp:
         if build.sha256:
             self.logger.log(f"Expected SHA-256: {build.sha256}")
         self.log_command_hint(
-            f"Exact manual command: ./paperscript.sh download --version {version} --channel STABLE"
+            f"Exact manual command: ./paperscript.sh download --version {version} --build {build.build_id}"
         )
         self.log_release_page(relevant=True)
         if download:
@@ -3786,7 +3786,7 @@ class PaperScriptApp:
         if build.sha256:
             self.logger.log(f"Expected SHA-256: {build.sha256}")
         self.log_command_hint(
-            f"Exact manual command: ./paperscript.sh download --version {version} --channel {build.channel}",
+            f"Exact manual command: ./paperscript.sh download --version {version} --build {build.build_id}",
             important=True,
         )
         self.log_release_page(relevant=True)

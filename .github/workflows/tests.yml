@@ -16,7 +16,8 @@ jobs:
       matrix:
         os:
           - macos-latest
-          - ubuntu-latest
+          # Ubuntu 26.04 does not provide Python 3.9 through setup-python.
+          - ubuntu-24.04
 
     steps:
       - name: Check out repository

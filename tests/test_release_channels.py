@@ -222,6 +222,7 @@ class ReleaseChannelRegressionTests(unittest.TestCase):
         output = self.run_cli("experimental")
 
         self.assertIn("26.3 build #152 (BETA", output)
+        self.assertIn("Exact manual command: ./paperscript.sh download --version 26.3 --build 152", output)
         self.assertNotIn("No preview release newer", output)
         self.assertIn(f"{paperscript.API_ROOT}/versions/26.2/builds", self.requested_urls)
 
@@ -235,7 +236,7 @@ class ReleaseChannelRegressionTests(unittest.TestCase):
         output = self.run_cli("stable")
 
         self.assertIn("Latest stable release overall: 26.2 build #129", output)
-        self.assertIn("download --version 26.2 --channel STABLE", output)
+        self.assertIn("Exact manual command: ./paperscript.sh download --version 26.2 --build 129", output)
         self.assertNotIn("Latest stable release overall: 26.3", output)
 
     def test_stable_download_with_beta_update_config_revalidates_stable_channel(self) -> None:
