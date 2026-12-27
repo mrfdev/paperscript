@@ -31,8 +31,8 @@ from urllib.request import Request, urlopen
 
 APP_NAME = "PaperScript"
 APP_VERSION = "5.2.1"
-APP_BUILD = "054"
-APP_RELEASE_DATE = "2026-11-25"
+APP_BUILD = "055"
+APP_RELEASE_DATE = "2026-12-27"
 APP_RELEASE = f"{APP_VERSION} build {APP_BUILD}"
 API_ROOT = "https://fill.papermc.io/v3/projects/paper"
 PROJECT_URL = "https://github.com/mrfdev/PaperScript"
@@ -414,7 +414,7 @@ def parse_version(version: str) -> ParsedVersion:
     suffix_rank = 3
     suffix_number = 0
     if suffix:
-        match = re.match(r"([A-Za-z]+)(\d*)", suffix)
+        match = re.match(r"([A-Za-z]+)-?(\d*)", suffix)
         label = match.group(1).lower() if match else suffix.lower()
         suffix_number = int(match.group(2)) if match and match.group(2) else 0
         if label in {"alpha", "a"}:
@@ -1260,6 +1260,13 @@ class PaperAPI:
                 normalized = dict(item)
                 normalized["id"] = version_id
                 normalized["group"] = version_info.get("group") or item.get("group") or guess_version_group(version_id)
+                support = version_info.get("support")
+                if isinstance(support, dict) and support.get("status"):
+                    normalized["support"] = support["status"]
+                java = version_info.get("java")
+                java_version = java.get("version") if isinstance(java, dict) else None
+                if isinstance(java_version, dict) and java_version.get("minimum"):
+                    normalized["minimumJavaVersion"] = java_version["minimum"]
                 versions.append(normalized)
             if versions:
                 return sorted(versions, key=lambda item: parse_version(item["id"]).key(), reverse=True)
@@ -1463,7 +1470,7 @@ class PaperAPI:
 
 
 def guess_version_group(version: str) -> str:
-    pieces = version.split(".")
+    pieces = version.partition("-")[0].split(".")
     if len(pieces) >= 2:
         return ".".join(pieces[:2])
     return version

@@ -577,6 +577,8 @@ fi
 # before we continue, let's select the latest matching Paper build or a legacy fallback
 _claimLauncherRunLock
 _selectEngineJar
+# Java opens logs/gc.log before Paper has a chance to create the directory.
+mkdir -p logs || _output oops "Could not create the JVM log directory: $_launcherDir/logs"
 _recordLastLaunchedJar
 
 [[ "$_eula" == true ]] && _javaParams="${_javaParams} -Dcom.mojang.eula.agree=true"

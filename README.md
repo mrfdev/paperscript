@@ -1,15 +1,17 @@
 # PaperScript
 
-**PaperScript 5.2.1 build 054 · 2026-11-25**
+**PaperScript 5.2.1 build 055 · 2026-12-27**
 
 PaperScript uses the PaperMC Fill v3 downloads service to stage Paper JARs on demand. It verifies each download and publishes the versioned JAR beside the one already in use. Start, stop, and restart the server through your usual workflow.
+
+On **2026-12-27**, PaperMC listed [26.3 build 278](https://fill.papermc.io/v3/projects/paper/versions/26.3/builds) as `STABLE` and [26.4.1 build 91](https://fill.papermc.io/v3/projects/paper/versions/26.4.1/builds) as `BETA`. The bundled launcher stays on 26.3. See [Testing Paper 26.4.1 Beta](#testing-paper-2641-beta) to try the preview separately.
 
 It is designed for the layout where your server root stays readable, while PaperScript keeps its own files in a visible `paperscript/` directory:
 
 ```text
 /anydirectory/
 /anydirectory/server.properties
-/anydirectory/Paper-26.3-262.jar
+/anydirectory/Paper-26.3-278.jar
 /anydirectory/paperscript.sh
 /anydirectory/paperscript/
 /anydirectory/paperscript/paperscript.py
@@ -114,7 +116,7 @@ These examples assume a central checkout. In the compact in-root layout, omit th
 
 PaperScript remains a drop-in component for server roots launched through `1MB-start.sh` and `1MB-minecraft.sh`. Refresh `paperscript.sh` and `paperscript/paperscript.py` together; replacing the shell launcher alone does not update the Python implementation. The tracked `paperscript/config.example.json` and `paperscript/LICENSE` can also be refreshed in place. This does not require a launcher edit, config migration, new package, or new command-line option. Preserve the server-local `paperscript/config.json`, `paperscript/state.json`, and `paperscript/last-launched-jar.txt`; the file locations, marker format, numeric JAR naming contract, and manual-start behavior are unchanged.
 
-For servers that use numeric filenames such as `Paper-26.3-262.jar`, PaperScript detects the newest local build and stages the latest eligible build beside it. The bundled `1MB-minecraft.sh` selects the greatest numeric build for its configured Minecraft version on the next manual start.
+For servers that use numeric filenames such as `Paper-26.3-278.jar`, PaperScript detects the newest local build and stages the latest eligible build beside it. The bundled `1MB-minecraft.sh` selects the greatest numeric build for its configured Minecraft version on the next manual start.
 
 Keep your local `paperscript/config.json`, `paperscript/state.json`, and `paperscript/last-launched-jar.txt` when refreshing the checkout. In particular, review changes to:
 
@@ -303,7 +305,7 @@ Examples:
 
 ### `list-versions`
 
-Lists every Paper version the API currently exposes.
+Lists every Paper version the API currently exposes, including its version group, support status and minimum Java version when available. PaperMC can mark a version as `SUPPORTED` while its newest build is still in `BETA`. Use `--channels` to check the release channel.
 
 Examples:
 
@@ -356,8 +358,8 @@ Examples:
 ./paperscript.sh download --version 1.20.4 --build 123
 ./paperscript.sh download --version 26.3 --channel STABLE
 ./paperscript.sh --force download --version 26.3
-./paperscript.sh --force download --version 26.3 --build 262
-./paperscript.sh download --version 26.3 --build 262 --force --yes
+./paperscript.sh --force download --version 26.3 --build 278
+./paperscript.sh download --version 26.3 --build 278 --force --yes
 ```
 
 Notes:
@@ -668,8 +670,6 @@ Useful per-server settings:
 
 The bundled `1MB-minecraft.sh` selects Minecraft **26.3**. Both `default_channel` and `check_latest_channel_only` default to `STABLE`. PaperScript discovers the latest eligible build from the Downloads Service.
 
-On **2026-11-25**, Paper **26.3 build 262** was the latest `STABLE` build. The exact-build examples for 26.3 use that release. [PaperMC 26.3 build metadata](https://fill.papermc.io/v3/projects/paper/versions/26.3/builds)
-
 Existing per-server config is preserved. If you previously opted into beta builds, edit only these settings in `paperscript/config.json` to follow stable releases again:
 
 ```json
@@ -698,7 +698,27 @@ For an existing 26.2 or older server, review plugin compatibility and backups, s
 
 `update` follows the family in `paperscript/last-launched-jar.txt`. The launcher writes the newly selected JAR to that marker immediately before invoking Java and restores the previous marker if Java exits with an error. With no usable marker, `update` falls back to the newest managed JAR. PaperScript never edits the launcher's configured version or migrates an existing server to a different family automatically.
 
-Use `experimental` to look for previews on versions newer than the stable release. Use `inspect 26.3` to see the available channels for 26.3.
+## Testing Paper 26.4.1 Beta
+
+Use a separate test directory and back up your server before trying a new version. [PaperMC's 26.4 release notes](https://papermc.io/news/26-4/) explain the configuration migration and warn that upgraded worlds cannot be downgraded. Keeping an older JAR alone does not let you roll back a world.
+
+From the PaperScript checkout, check the current preview and stage the newest 26.4.1 beta in a fresh directory. Keep the directory path printed by the first command for the manual launch.
+
+```bash
+test_server="$(mktemp -d)" &&
+  printf '%s\n' "$test_server" &&
+  ./paperscript.sh --server-dir "$test_server" --no-metadata-cache experimental &&
+  ./paperscript.sh --server-dir "$test_server" download --version 26.4.1 --channel BETA &&
+  ./paperscript.sh --server-dir "$test_server" verify
+```
+
+For the exact build checked on 2026-12-27, replace `--channel BETA` with `--build 91`. To follow the newest preview across versions, use `experimental --download` instead of the version-specific download.
+
+To launch the beta, copy `1MB-minecraft.sh` into the test directory and set `_minecraftVersion` to `26.4.1` in that copy. The launcher matches the full version, so a setting of `26.4` will skip `Paper-26.4.1-91.jar`. For local testing, set `server-ip=127.0.0.1` and choose an unused port in the test server's `server.properties` before starting it manually.
+
+On a first start, Paper may stop after creating `eula.txt`. Review the Minecraft EULA and restart only if you accept it and have recorded that choice in the test directory.
+
+For subsequent `update` runs on that test server, set `check_latest_channel_only` to `"BETA"` in its `paperscript/config.json`. With the default `STABLE` setting, `update` stages nothing while 26.4.1 has no stable build. Change the setting back to `"STABLE"` when you want stable builds.
 
 ## When The Website Shows A Newer Build
 
@@ -730,14 +750,14 @@ If a build is already selected and you want PaperScript to re-check that request
 ./paperscript.sh --force update
 ./paperscript.sh --force stable --download
 ./paperscript.sh --force experimental --download
-./paperscript.sh --force download --version 26.3 --build 262
+./paperscript.sh --force download --version 26.3 --build 278
 ./paperscript.sh stable --download --yes --force
 ```
 
 Inside `inspect` and `explore`, PaperScript can also offer:
 
 ```text
-Build Paper-26.3-262.jar is already staged. Re-check it against the Paper API? [y/N]
+Build Paper-26.3-278.jar is already staged. Re-check it against the Paper API? [y/N]
 ```
 
 when the selected build is already staged. An existing target is kept byte-for-byte and is only accepted when its checksum matches the Paper API.
@@ -801,6 +821,7 @@ For the configured `_minecraftVersion`, the customized launcher:
 - ignores other Minecraft versions, partial downloads, and malformed build names
 - ignores symlink JAR candidates
 - falls back to the legacy `paper-<version>.jar` name when no versioned build exists
+- creates `logs/` before Java opens `logs/gc.log` on first launch
 - writes the exact selected basename atomically to `paperscript/last-launched-jar.txt` before invoking Java
 - resolves and enters its own directory first, so launching it from another working directory cannot select another server's JAR
 - keeps a fail-closed launch lock for the JVM lifetime, refuses overlapping launches, and restores the prior valid marker when Java returns an error

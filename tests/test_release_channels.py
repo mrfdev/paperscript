@@ -103,6 +103,27 @@ class ReleaseChannelRegressionTests(unittest.TestCase):
             fill_build("26.3", 174, "BETA"),
         ])
 
+    def add_26_4_previews(self) -> None:
+        versions = f"{paperscript.API_ROOT}/versions"
+        self.responses[versions]["versions"].extend([
+            {"version": {"id": "26.4-rc-1"}},
+            {"version": {"id": "26.4"}},
+            {"version": {"id": "26.4-rc-2"}},
+            {"version": {
+                "id": "26.4.1",
+                "support": {"status": "SUPPORTED"},
+                "java": {"version": {"minimum": 25}},
+            }},
+        ])
+        self.responses[f"{versions}/26.3/builds"].append(fill_build("26.3", 278, "STABLE"))
+        for version, build in [("26.4-rc-1", 45), ("26.4-rc-2", 49), ("26.4", 71)]:
+            self.responses[f"{versions}/{version}/builds"] = [fill_build(version, build, "ALPHA")]
+        self.responses[f"{versions}/26.4.1/builds"] = [
+            fill_build("26.4.1", 88, "BETA"),
+            fill_build("26.4.1", 91, "BETA"),
+            fill_build("26.4.1", 87, "ALPHA"),
+        ]
+
     def run_cli(self, *command: str) -> str:
         stdout, stderr = io.StringIO(), io.StringIO()
         original_jars = {path: path.read_bytes() for path in self.server_dir.glob("*.jar")}
@@ -131,6 +152,47 @@ class ReleaseChannelRegressionTests(unittest.TestCase):
             original_jars,
         )
         return stdout.getvalue()
+
+    def test_list_versions_orders_and_groups_patch_release_and_hyphenated_candidates(self) -> None:
+        self.add_26_4_previews()
+
+        output = self.run_cli("list-versions", "--limit", "4")
+
+        entries = [line.strip() for line in output.splitlines() if line.startswith("  - ")]
+        self.assertEqual(entries, [
+            "- 26.4.1 (group 26.4; support SUPPORTED; java 25+)",
+            "- 26.4 (group 26.4)",
+            "- 26.4-rc-2 (group 26.4)",
+            "- 26.4-rc-1 (group 26.4)",
+        ])
+
+    def test_patch_preview_is_available_without_moving_stable_updates(self) -> None:
+        self.add_26_4_previews()
+        self.write_config(None)
+
+        self.assertIn("would atomically publish Paper-26.3-278.jar", self.run_cli("update"))
+        preview = self.run_cli("experimental", "--download")
+        self.assertIn("26.4.1 build #91 (BETA", preview)
+        self.assertIn("Exact manual command: ./paperscript.sh download --version 26.4.1 --build 91", preview)
+        self.assertIn("would atomically publish Paper-26.4.1-91.jar", preview)
+        explicit = self.run_cli("download", "--version", "26.4.1", "--channel", "BETA")
+        self.assertIn("would atomically publish Paper-26.4.1-91.jar", explicit)
+
+    def test_patch_launcher_requires_opt_in_to_beta_updates(self) -> None:
+        self.add_26_4_previews()
+        patch_jar = self.server_dir / "Paper-26.4.1-88.jar"
+        patch_jar.write_bytes(b"existing beta")
+        (self.runtime_dir / paperscript.LAST_LAUNCHED_JAR_MARKER).write_text(
+            patch_jar.name + "\n", encoding="utf-8"
+        )
+
+        self.write_config(None)
+        output = self.run_cli("update")
+        self.assertIn("No STABLE build was found", output)
+        self.assertNotIn("would atomically publish", output)
+
+        self.write_config("BETA")
+        self.assertIn("would atomically publish Paper-26.4.1-91.jar", self.run_cli("update"))
 
     def test_default_command_beta_update_bypasses_valid_build_142_cache(self) -> None:
         cache_dir = self.runtime_dir / "cache"

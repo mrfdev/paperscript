@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import signal
 import shutil
 import subprocess
@@ -33,6 +34,7 @@ class OneMbMinecraftJarSelectionTests(unittest.TestCase):
         active_launcher_pid: int | None = None,
         ownerless_launcher_lock: bool = False,
         java_exit_code: int = 0,
+        minecraft_version: str | None = None,
     ) -> LauncherRun:
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -57,6 +59,14 @@ class OneMbMinecraftJarSelectionTests(unittest.TestCase):
 
         launcher = server_dir / LAUNCHER_PATH.name
         shutil.copy2(LAUNCHER_PATH, launcher)
+        if minecraft_version is not None:
+            configured = re.sub(
+                r'^_minecraftVersion="[^"]+"$',
+                f'_minecraftVersion="{minecraft_version}"',
+                launcher.read_text(encoding="utf-8"),
+                flags=re.MULTILINE,
+            )
+            launcher.write_text(configured, encoding="utf-8")
         launcher.chmod(0o755)
         for jar_name in jar_names:
             (server_dir / jar_name).write_bytes(b"test jar placeholder")
@@ -70,6 +80,10 @@ class OneMbMinecraftJarSelectionTests(unittest.TestCase):
 if [ "${1:-}" = "-version" ]; then
     printf '%s\n' 'openjdk version "26.0.2"' >&2
     exit 0
+fi
+# The JVM opens its GC log before Paper can create the logs directory.
+if [[ "$*" == *"logs/gc.log"* ]]; then
+    : >>logs/gc.log || exit 1
 fi
 printf '%s\n' "$@" >"${FAKE_JAVA_ARGS:?}"
 exit "${FAKE_JAVA_EXIT:-0}"
@@ -129,6 +143,21 @@ exit "${FAKE_JAVA_EXIT:-0}"
 
         self.assertEqual(self.selected_jar(result), "PAPER-26.3-10.JAR")
         self.assertEqual(result.marker_content, "PAPER-26.3-10.JAR")
+
+    def test_first_launch_of_patch_version_opens_gc_log_and_records_matching_build(self) -> None:
+        result = self.run_launcher(
+            [
+                "Paper-26.3-278.jar",
+                "Paper-26.4-71.jar",
+                "Paper-26.4.1-9.jar",
+                "Paper-26.4.1-91.jar",
+                "Paper-26.4.10-999.jar",
+            ],
+            minecraft_version="26.4.1",
+        )
+
+        self.assertEqual(self.selected_jar(result), "Paper-26.4.1-91.jar")
+        self.assertEqual(result.marker_content, "Paper-26.4.1-91.jar")
 
     def test_uses_legacy_current_version_name_when_no_build_jar_exists(self) -> None:
         result = self.run_launcher(["paper-26.3.jar", "Paper-26.2-999.jar", "Paper-26.4-999.jar"])
