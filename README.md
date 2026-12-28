@@ -1,8 +1,10 @@
 # PaperScript
 
-**PaperScript 5.2.1 build 055 · 2026-12-27**
+**PaperScript 5.2.2 build 056 · 2026-12-28**
 
 PaperScript uses the PaperMC Fill v3 downloads service to stage Paper JARs on demand. It verifies each download and publishes the versioned JAR beside the one already in use. Start, stop, and restart the server through your usual workflow.
+
+**New in 5.2.2** · [Preview archive moves and deletions](#update) before staging, [verify the predicted next JAR](#verify) with `verify --next`, and [preview setup](#init) without writing files. Suggested commands now keep your explicit `--server-dir`.
 
 On **2026-12-27**, PaperMC listed [26.3 build 278](https://fill.papermc.io/v3/projects/paper/versions/26.3/builds) as `STABLE` and [26.4.1 build 91](https://fill.papermc.io/v3/projects/paper/versions/26.4.1/builds) as `BETA`. The bundled launcher stays on 26.3. See [Testing Paper 26.4.1 Beta](#testing-paper-2641-beta) to try the preview separately.
 
@@ -94,6 +96,12 @@ chmod +x paperscript.sh paperscript/paperscript.py
 
 For the compact layout shown above, place `paperscript.sh` and the tracked `paperscript/` directory directly in the server root. Do not run from a child checkout without `--server-dir`, because the current working directory is the default target.
 
+When you supply `--server-dir`, suggested commands include the resolved server path, quoted for the shell. For example, a check against `/srv/minecraft/Live Server` keeps that target in the suggested update command.
+
+```bash
+./paperscript.sh --server-dir '/srv/minecraft/Live Server' update --dry-run
+```
+
 If you want to initialize or repair the runtime files manually:
 
 ```bash
@@ -132,16 +140,23 @@ If you intentionally want a fresh runtime, start once with the bundled `1MB-mine
 
 ## Quick Start
 
-Show the current state:
+From the server root, check the current state and preview the changes. If you use a central checkout, add `--server-dir /path/to/server` to each command.
 
 ```bash
 ./paperscript.sh status
+./paperscript.sh update --dry-run
 ```
 
-Stage the latest Paper build for the launcher-selected Minecraft family on the configured update channel (`STABLE` by default). Running `./paperscript.sh` without a command does the same thing:
+Review the proposed download, archive moves and permanent deletions. When ready, stage the latest eligible build for the launcher's Minecraft version on the configured channel (`STABLE` by default). Running `./paperscript.sh` without a command also runs `update`.
 
 ```bash
 ./paperscript.sh update
+```
+
+If the bundled launcher has already recorded a selection, check the JAR it should use on the next manual start. On a fresh installation without a launcher marker, use `verify` to check the newest managed JAR.
+
+```bash
+./paperscript.sh verify --next
 ```
 
 Force a re-download and verification of the latest build on that update channel for the launcher family:
@@ -183,7 +198,10 @@ Behavior:
 - The verified file is mode `0644`, fsynced, then atomically published under its numeric build filename without overwriting any path that appeared concurrently.
 - PaperScript never asks to stop the server and contains no stop/kill path.
 - After staging, valid launcher identity enables bounded root cleanup; missing/invalid identity defers cleanup without guessing.
-- If `--dry-run` is used, it reports JAR/archive actions without staging, moving, or pruning JARs; normal target-local config, logging, and metadata-cache activity may still occur. Disk-space, write-access, and directory-sync preflight checks run only during an actual download.
+- `update --dry-run` includes the proposed JAR in the retention calculation. It lists the JARs to keep, each move to the archive and each archived file that would be permanently deleted. If the archive already contains a matching filename, the preview distinguishes removal of an identical root copy from a conflict that stops cleanup.
+- If cleanup is disabled or the launcher marker is unusable, the preview explains why cleanup would be skipped.
+- The same preview applies to `download`, `stable --download` and `experimental --download`. It distinguishes a new download from reusing an existing target or rechecking it with `--force`. The real run recalculates the plan because the server directory or available builds may have changed.
+- A staging preview leaves JARs, archives and staging records untouched. Config, logs and API cache files may still be written. Disk-space, write-access and directory-sync preflight checks run only during an actual download.
 
 Examples:
 
@@ -198,7 +216,7 @@ Examples:
 
 ### `status`
 
-Shows PaperScript, launcher, staged-JAR, retention, and release state, including the newest preview release beyond stable when one exists.
+Shows PaperScript, launcher, staged-JAR, retention, and release state, including the newest preview release beyond stable when one exists. With command hints enabled, `status` suggests `update --dry-run` and offers `verify --next` when it can identify a single numeric JAR for the next launch.
 
 The normal full view can include:
 
@@ -278,15 +296,16 @@ Examples:
 
 ### `verify`
 
-Under the per-server mutation lock, hashes the newest managed jar through a no-follow file
-descriptor and confirms that its path, inode, contents, and newest-target selection remain
-unchanged throughout verification. It compares the digest against:
+| Command | JAR checked |
+| --- | --- |
+| `verify` | Newest managed JAR across all Minecraft versions, including staged previews. |
+| `verify --next` | Highest numeric build for the Minecraft version in `paperscript/last-launched-jar.txt`, using the same prediction as `status`. |
 
-- every non-empty SHA-256 recorded for that same jar in `state.json` during the last
-  PaperScript stage
-- a valid SHA-256 fetched from the Paper API for that exact version and build through a
-  fresh lookup that always bypasses local metadata cache contents
-- the command also reports the recorded staging channel and current channel from the API
+For example, if the launcher last selected `Paper-26.3-270.jar` and you staged both `Paper-26.3-278.jar` and `Paper-26.4.1-91.jar`, `verify --next` checks 26.3 build 278. Plain `verify` checks 26.4.1 build 91.
+
+`--next` assumes the launcher's configured version is unchanged since the last launch. PaperScript does not execute the launcher or read later edits to `_minecraftVersion`. A valid legacy marker can identify the version if a numeric build is available. If the marker is missing, invalid or changes during verification, or if the highest numeric build is missing or ambiguous, the command exits with status `1` without falling back to another version.
+
+Both modes hold the per-server mutation lock, hash the selected JAR through a no-follow file descriptor and check that its path, inode, contents and selection remain unchanged. They compare every applicable digest in `state.json` and fetch a fresh SHA-256 for the exact build from the Paper API. The output also reports the recorded staging channel when available and the current API channel.
 
 `verify` exits with status `0` only after the target remains stable and every applicable
 digest matches. It exits with status `1` when the jar is missing or changes during the
@@ -300,7 +319,8 @@ Examples:
 
 ```bash
 ./paperscript.sh verify
-./paperscript.sh --server-dir /srv/mc/live verify
+./paperscript.sh verify --next
+./paperscript.sh --server-dir /srv/mc/live verify --next
 ```
 
 ### `list-versions`
@@ -447,8 +467,9 @@ It can create:
 - `todo.log`
 - `downloads/`
 - `backups/`
+- `cache/`
 
-It asks before its listed repair actions unless you use `--yes`. PaperScript startup itself may already create target-local config, directories, and log scaffolding.
+`init --dry-run` lists missing directories, files and pending config updates without creating directories, rewriting config or appending to logs. A normal `init` can create config, directories and logs at startup. It asks before the remaining repair actions unless you use `--yes`.
 
 Examples:
 
@@ -479,7 +500,7 @@ Examples:
 - `--force`
   Allow the same build to be selected again. PaperScript still refuses to overwrite an existing JAR whose checksum differs.
 - `--dry-run`
-  Show what would happen without downloading, moving jars, or pruning archives.
+  Preview downloads, moves and archive deletions without changing JARs. Only `init --dry-run` guarantees no runtime writes.
 - `--quiet`
   Suppress normal console output. Logs still go to `paperscript/logs.log`.
 - `--no-color`
@@ -849,7 +870,7 @@ Run `bash -n` separately for each script; additional filenames in a single invoc
 
 The drift checks compare the documented config with the runtime defaults and tracked example config, keep `paperscript/todo.log` equal to the runtime's `TODO_TEMPLATE`, and compare the README's launcher defaults, layout example, and CLI version example with the bundled launcher's Minecraft and Java settings. Update those references together when changing defaults; dated release observations remain historical evidence.
 
-The unit suite verifies version ordering, stable-channel defaults, same-version build-upgrade behavior, preview selection, saved channel metadata, fresh exact-build authorization, fail-closed fresh-API verification, atomic and symlink-safe metadata caching, terminal-control neutralization, atomic state/config defaults, launcher marker publication and rollback, numeric latest-build selection, non-disruptive staging, disk/permission/durability preflight, response size caps, private-inode continuity, executable JAR/CRC validation, per-server and active-launch locking, fail-closed marker handling, symlink/version containment, dry-run pruning previews, root retention, and archive caps. Launcher tests use a disposable fake `java` executable and never start a real server.
+The suite checks that command hints preserve quoted server paths, `init --dry-run` leaves files untouched, staging previews match actual archive operations, and `verify --next` rejects ambiguous or changing selections. It also covers release channels, fresh API authorization and checksums, metadata caching, terminal output, atomic state and config writes, download limits, JAR validation, locks, retention and rollback. Launcher tests use a disposable fake `java` executable and never start a real server.
 
 Run the opt-in live PaperMC smoke test:
 

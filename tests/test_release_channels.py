@@ -3,6 +3,8 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import os
+import shlex
 import sys
 import tempfile
 import unittest
@@ -44,7 +46,10 @@ class ReleaseChannelRegressionTests(unittest.TestCase):
     def setUp(self) -> None:
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
-        self.server_dir = Path(self.directory.name).resolve()
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(MODULE_PATH.parents[1])
+        self.server_dir = Path(self.directory.name).resolve() / "Floris' Server $(test)"
+        self.server_dir.mkdir()
         self.runtime_dir = self.server_dir / "paperscript"
         self.runtime_dir.mkdir()
         (self.runtime_dir / "state.json").write_text("{}\n", encoding="utf-8")
@@ -124,13 +129,11 @@ class ReleaseChannelRegressionTests(unittest.TestCase):
             fill_build("26.4.1", 87, "ALPHA"),
         ]
 
-    def run_cli(self, *command: str) -> str:
+    def run_cli(self, *command: str, expected_exit: int = 0, explicit_server: bool = True) -> str:
         stdout, stderr = io.StringIO(), io.StringIO()
         original_jars = {path: path.read_bytes() for path in self.server_dir.glob("*.jar")}
-        argv = [
-            "paperscript.py", "--server-dir", str(self.server_dir),
-            "--no-color", "--dry-run", *command,
-        ]
+        target = ["--server-dir", str(self.server_dir)] if explicit_server else []
+        argv = ["paperscript.py", *target, "--no-color", "--dry-run", *command]
         guards = [
             mock.patch.object(sys, "argv", argv),
             mock.patch.object(paperscript.time, "time", return_value=self.NOW),
@@ -145,13 +148,55 @@ class ReleaseChannelRegressionTests(unittest.TestCase):
             for guard in guards:
                 stack.enter_context(guard)
             exit_code = paperscript.main()
-        self.assertEqual(exit_code, 0, stderr.getvalue())
-        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(exit_code, expected_exit, stderr.getvalue())
+        if expected_exit == 0:
+            self.assertEqual(stderr.getvalue(), "")
         self.assertEqual(
             {path: path.read_bytes() for path in self.server_dir.glob("*.jar")},
             original_jars,
         )
-        return stdout.getvalue()
+        return stderr.getvalue() if expected_exit else stdout.getvalue()
+
+    def assert_exact_command(self, output: str, version: str, build: int) -> None:
+        prefix = "Exact manual command: "
+        commands = [shlex.split(line[len(prefix):]) for line in output.splitlines() if line.startswith(prefix)]
+        self.assertEqual(commands, [[
+            "./paperscript.sh", "--server-dir", str(self.server_dir),
+            "download", "--version", version, "--build", str(build),
+        ]])
+
+    def test_status_and_update_hints_keep_the_selected_server(self) -> None:
+        backups = self.runtime_dir / "backups"
+        backups.mkdir()
+        (backups / "legacy.jar").write_bytes(b"backup")
+        status = self.run_cli("status")
+        self.write_config(None)
+        update = self.run_cli("update")
+        prefix = f"./paperscript.sh --server-dir {shlex.quote(str(self.server_dir))}"
+        for action in (
+            "update --dry-run", "update", "--force update", "verify --next",
+            "experimental --download", "cleanup --backups", "cleanup --metadata-cache",
+        ):
+            self.assertIn(f"{prefix} {action}", status)
+        self.assertIn(f"{prefix} --no-metadata-cache inspect 26.3", update)
+        self.assertNotIn("./paperscript.sh ", (status + update).replace(prefix, ""))
+
+    def test_hints_outside_checkout_use_its_launcher(self) -> None:
+        os.chdir(self.server_dir)
+        output = self.run_cli("stable", explicit_server=False)
+        command = output.split("Exact manual command: ", 1)[1].splitlines()[0]
+        self.assertEqual(shlex.split(command), [
+            str(MODULE_PATH.parents[1] / "paperscript.sh"), "download", "--version", "26.2", "--build", "129",
+        ])
+
+    def test_missing_build_and_version_errors_keep_the_selected_server(self) -> None:
+        prefix = f"./paperscript.sh --server-dir {shlex.quote(str(self.server_dir))}"
+        missing_build = self.run_cli("download", "--version", "26.2", "--build", "999", expected_exit=1)
+        self.assertIn(f"{prefix} inspect 26.2", missing_build)
+        with mock.patch.object(self, "request_json", side_effect=paperscript.PaperScriptError("VERSION_NOT_FOUND")):
+            missing_version = self.run_cli("inspect", "26.99", expected_exit=1)
+        self.assertIn(f"{prefix} list-versions --channels", missing_version)
+        self.assertIn(f"{prefix} experimental", missing_version)
 
     def test_list_versions_orders_and_groups_patch_release_and_hyphenated_candidates(self) -> None:
         self.add_26_4_previews()
@@ -173,7 +218,7 @@ class ReleaseChannelRegressionTests(unittest.TestCase):
         self.assertIn("would atomically publish Paper-26.3-278.jar", self.run_cli("update"))
         preview = self.run_cli("experimental", "--download")
         self.assertIn("26.4.1 build #91 (BETA", preview)
-        self.assertIn("Exact manual command: ./paperscript.sh download --version 26.4.1 --build 91", preview)
+        self.assert_exact_command(preview, "26.4.1", 91)
         self.assertIn("would atomically publish Paper-26.4.1-91.jar", preview)
         explicit = self.run_cli("download", "--version", "26.4.1", "--channel", "BETA")
         self.assertIn("would atomically publish Paper-26.4.1-91.jar", explicit)
@@ -284,7 +329,7 @@ class ReleaseChannelRegressionTests(unittest.TestCase):
         output = self.run_cli("experimental")
 
         self.assertIn("26.3 build #152 (BETA", output)
-        self.assertIn("Exact manual command: ./paperscript.sh download --version 26.3 --build 152", output)
+        self.assert_exact_command(output, "26.3", 152)
         self.assertNotIn("No preview release newer", output)
         self.assertIn(f"{paperscript.API_ROOT}/versions/26.2/builds", self.requested_urls)
 
@@ -298,7 +343,7 @@ class ReleaseChannelRegressionTests(unittest.TestCase):
         output = self.run_cli("stable")
 
         self.assertIn("Latest stable release overall: 26.2 build #129", output)
-        self.assertIn("Exact manual command: ./paperscript.sh download --version 26.2 --build 129", output)
+        self.assert_exact_command(output, "26.2", 129)
         self.assertNotIn("Latest stable release overall: 26.3", output)
 
     def test_stable_download_with_beta_update_config_revalidates_stable_channel(self) -> None:

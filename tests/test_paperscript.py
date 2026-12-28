@@ -442,6 +442,46 @@ class TerminalOutputSafetyTests(unittest.TestCase):
 
 
 class ReleaseAndConfigTests(unittest.TestCase):
+    def test_init_preview_lists_runtime_files_without_creating_them(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            server = Path(directory).resolve() / "new server"
+            runtime = server / "paperscript"
+            output = io.StringIO()
+            argv = ["paperscript.py", "--server-dir", str(server), "init", "--dry-run"]
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(sys, "stdout", output):
+                self.assertEqual(paperscript.main(), 0)
+
+            self.assertFalse(server.exists())
+            for name in ("config.json", "state.json", "logs.log", "todo.log", "cache", "downloads", "backups"):
+                self.assertIn(str(runtime / name), output.getvalue())
+            self.assertNotIn("created safe target-local defaults", output.getvalue())
+
+    def test_init_preview_preserves_config_and_log_even_with_interactive_contact(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            server = Path(directory).resolve()
+            runtime = server / "paperscript"
+            runtime.mkdir()
+            original_config = '{"metadata_cache_dir":"custom-cache"}\n'
+            config = runtime / "config.json"
+            config.write_text(original_config, encoding="utf-8")
+            log = runtime / "logs.log"
+            log.write_text("unchanged\n", encoding="utf-8")
+            output = io.StringIO()
+            argv = [
+                "paperscript.py", "--server-dir", str(server),
+                "--contact", "test@example.org", "--dry-run", "init",
+            ]
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(sys, "stdout", output), mock.patch.object(
+                sys.stdin, "isatty", return_value=True
+            ), mock.patch.dict(paperscript.os.environ, {"PAPERSCRIPT_USER_AGENT": ""}):
+                self.assertEqual(paperscript.main(), 0)
+
+            self.assertEqual(config.read_text(encoding="utf-8"), original_config)
+            self.assertEqual(log.read_text(encoding="utf-8"), "unchanged\n")
+            self.assertEqual(set(runtime.iterdir()), {config, log})
+            self.assertIn(f"Update config file {config}", output.getvalue())
+            self.assertIn(str(runtime / "custom-cache"), output.getvalue())
+
     def test_release_metadata_format(self) -> None:
         self.assertRegex(paperscript.APP_VERSION, r"^\d+\.\d+\.\d+$")
         self.assertRegex(paperscript.APP_BUILD, r"^\d{3}$")
@@ -791,6 +831,7 @@ class VerifyCommandTests(unittest.TestCase):
         app = object.__new__(paperscript.PaperScriptApp)
         app.server_dir = Path(directory)
         app.server_runtime_dir = app.server_dir / "paperscript"
+        app.last_launched_jar_marker_path = app.server_runtime_dir / paperscript.LAST_LAUNCHED_JAR_MARKER
         app.server_lock_path = app.server_runtime_dir / "locks" / "paper-jars.lock"
         app.state = dict(state or {})
         app.logger = RecordingLogger()
@@ -799,6 +840,93 @@ class VerifyCommandTests(unittest.TestCase):
         app.api = mock.Mock()
         app.api.get_build_by_id.return_value = authoritative
         return app, jar_path, authoritative
+
+    def run_cli(self, directory: str, *command: str, responses: dict[str, object], code: int = 0) -> str:
+        argv = ["paperscript.py", "--server-dir", directory, *command]
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(
+            sys, "stdout", stdout
+        ), mock.patch.object(sys, "stderr", stderr), mock.patch.object(
+            paperscript, "run_command", return_value=paperscript.subprocess.CompletedProcess([], 1, "", "")
+        ), mock.patch.object(paperscript.PaperAPI, "_request_json", side_effect=responses.__getitem__):
+            self.assertEqual(paperscript.main(), code, stderr.getvalue())
+        return stdout.getvalue() if code == 0 else stderr.getvalue()
+
+    def test_verify_next_checks_launcher_family_instead_of_newer_preview(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runtime = root / "paperscript"
+            runtime.mkdir()
+            (root / "Paper-26.2-9.jar").write_bytes(b"last launched")
+            (runtime / paperscript.LAST_LAUNCHED_JAR_MARKER).write_text(
+                "Paper-26.2-9.jar\n", encoding="utf-8"
+            )
+            (root / "Paper-26.2-84.jar").write_bytes(b"next launch")
+            (root / "Paper-26.3-7.jar").write_bytes(b"preview")
+            stable = build_info()
+            stable.sha256 = paperscript.hashlib.sha256(b"next launch").hexdigest()
+            preview = build_info("26.3", 7, "BETA")
+            preview.sha256 = paperscript.hashlib.sha256(b"preview").hexdigest()
+            for options, target in [(["--next"], stable), ([], preview)]:
+                with self.subTest(options=options):
+                    responses = {f"{paperscript.API_ROOT}/versions/{target.version}/builds": fill_build_payload(target)}
+                    output = self.run_cli(directory, "verify", *options, responses=responses)
+                    self.assertIn(f"Verify target: {target.filename}", output)
+
+    def test_ambiguous_next_build_is_reported_by_status_and_refused_by_verify(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            app, target, authoritative = self.make_app(directory)
+            app.server_runtime_dir.mkdir()
+            app.last_launched_jar_marker_path.write_text(target.name, encoding="utf-8")
+            (app.server_dir / "Paper-26.2-084.jar").write_bytes(b"other jar with the same build")
+            responses = {
+                f"{paperscript.API_ROOT}/versions": {"versions": [{"version": {"id": "26.2"}}]},
+                f"{paperscript.API_ROOT}/versions/26.2/builds": fill_build_payload(authoritative),
+            }
+            status = self.run_cli(directory, "status", "--compact", responses=responses)
+            self.assertRegex(status, r"Predicted next selection .*ambiguous")
+            failure = self.run_cli(directory, "verify", "--next", responses={}, code=1)
+            self.assertIn("ambiguous", failure)
+
+    def test_verify_next_requires_valid_marker_and_numeric_build_in_its_family(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            app, target, _ = self.make_app(directory)
+            app.server_runtime_dir.mkdir()
+            marker = app.last_launched_jar_marker_path
+            legacy = app.server_dir / "Paper-26.2.jar"
+            target.rename(legacy)
+            (app.server_dir / "Paper-26.3-7.jar").write_bytes(b"preview")
+            for name, message in [
+                (None, "No valid launcher marker"),
+                ("../unsafe.jar", "safe jar basename"),
+                (legacy.name, "No numeric Paper jar"),
+            ]:
+                with self.subTest(name=name):
+                    if name:
+                        marker.write_text(name, encoding="utf-8")
+                    failure = self.run_cli(directory, "verify", "--next", responses={}, code=1)
+                    self.assertIn(message, failure)
+            target.write_bytes(legacy.read_bytes())
+            app.run_verify(next_launch=True)
+            app.api.get_build_by_id.assert_called_once_with("26.2", 84, use_cache=False)
+
+    def test_verify_next_rejects_marker_replacement_during_lookup(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            app, target, authoritative = self.make_app(directory)
+            app.server_runtime_dir.mkdir()
+            marker = app.last_launched_jar_marker_path
+            marker.write_text(target.name, encoding="utf-8")
+
+            def replace_marker(*args: object, **kwargs: object) -> paperscript.BuildInfo:
+                # Another launch can publish the same basename without changing the predicted jar.
+                replacement = marker.with_suffix(".tmp")
+                replacement.write_text(target.name, encoding="utf-8")
+                replacement.replace(marker)
+                return authoritative
+
+            app.api.get_build_by_id.side_effect = replace_marker
+            with self.assertRaisesRegex(paperscript.PaperScriptError, "launcher marker changed"):
+                app.run_verify(next_launch=True)
 
     def test_success_requires_fresh_exact_api_checksum(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -1046,20 +1174,21 @@ class VerifyCommandTests(unittest.TestCase):
                 app.run_verify()
 
     def test_newer_managed_jar_appearing_during_lookup_fails(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            app, _, authoritative = self.make_app(directory)
+        for next_launch, subject in [(False, "newest managed jar"), (True, "predicted next jar")]:
+            with self.subTest(next_launch=next_launch), tempfile.TemporaryDirectory() as directory:
+                app, target, authoritative = self.make_app(directory)
+                if next_launch:
+                    app.server_runtime_dir.mkdir()
+                    app.last_launched_jar_marker_path.write_text(target.name, encoding="utf-8")
 
-            def publish_newer_during_lookup(*args: object, **kwargs: object) -> paperscript.BuildInfo:
-                (app.server_dir / "Paper-26.2-85.jar").write_bytes(b"unverified newer jar")
-                return authoritative
+                def publish_newer_during_lookup(*args: object, **kwargs: object) -> paperscript.BuildInfo:
+                    (app.server_dir / "Paper-26.2-85.jar").write_bytes(b"unverified newer jar")
+                    return authoritative
 
-            app.api.get_build_by_id.side_effect = publish_newer_during_lookup
+                app.api.get_build_by_id.side_effect = publish_newer_during_lookup
 
-            with self.assertRaisesRegex(
-                paperscript.PaperScriptError,
-                "no longer the newest managed jar",
-            ):
-                app.run_verify()
+                with self.assertRaisesRegex(paperscript.PaperScriptError, f"no longer the {subject}"):
+                    app.run_verify(next_launch=next_launch)
 
     def test_verify_fails_while_server_mutation_lock_is_held(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -1903,6 +2032,78 @@ class NonDisruptiveStagingTests(unittest.TestCase):
                 any("did not stop, start, restart, or signal" in message for message in app.logger.messages)
             )
 
+    def test_staging_preview_names_the_same_moves_and_prunes_as_the_real_stage(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            app, build = self.make_app(directory, executable_jar_bytes(), "Paper-26.2-9.jar")
+            active = app.server_dir / "Paper-26.2-9.jar"
+            previous = app.server_dir / "Paper-26.2-10.jar"
+            active.write_bytes(b"active")
+            previous.write_bytes(b"previous")
+            archive = app.jar_archive_dir / "26.2"
+            archive.mkdir(parents=True)
+            for number in range(1, 6):
+                (archive / f"Paper-26.2-{number}.jar").write_bytes(b"old")
+            oldest = archive / "Paper-26.2-1.jar"
+
+            app.args.dry_run = True
+            app.stage_build(build)
+
+            output = "\n".join(app.logger.messages)
+            self.assertIn(f"would archive {previous.name} to {archive / previous.name}", output)
+            self.assertRegex(output, rf"would permanently prune .*{re.escape(str(oldest))}")
+            self.assertNotIn(f"{previous.name} would remain unchanged", output)
+            self.assertNotIn(f"would archive {active.name}", output)
+            self.assertEqual(previous.read_bytes(), b"previous")
+            self.assertTrue(oldest.exists())
+            self.assertFalse((archive / previous.name).exists())
+            self.assertFalse((app.server_dir / build.filename).exists())
+            self.assertFalse(app.state_path.exists())
+
+            app.args.dry_run = False
+            app.stage_build(build)
+
+            self.assertEqual(active.read_bytes(), b"active")
+            self.assertFalse(previous.exists())
+            self.assertEqual((archive / previous.name).read_bytes(), b"previous")
+            self.assertFalse(oldest.exists())
+            self.assertEqual(len(list(archive.iterdir())), 5)
+
+    def test_staging_preview_distinguishes_duplicate_from_conflicting_archive(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            app, build = self.make_app(directory, executable_jar_bytes(), "Paper-26.2-9.jar")
+            (app.server_dir / "Paper-26.2-9.jar").write_bytes(b"active")
+            source = app.server_dir / "Paper-26.2-10.jar"
+            source.write_bytes(b"old")
+            archived = app.jar_archive_dir / "26.2" / source.name
+            archived.parent.mkdir(parents=True)
+            app.args.dry_run = True
+            for content, expected in [(b"old", "would remove duplicate"), (b"different", "retention deferred")]:
+                with self.subTest(content=content):
+                    archived.write_bytes(content)
+                    app.logger.messages.clear()
+                    app.stage_build(build)
+                    output = "\n".join(app.logger.messages)
+                    self.assertIn(expected, output)
+                    self.assertNotIn(f"would archive {source.name}", output)
+                    self.assertEqual(source.read_bytes(), b"old")
+                    self.assertEqual(archived.read_bytes(), content)
+
+    def test_staging_preview_reports_unusable_archive_without_changing_it(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            app, build = self.make_app(directory, executable_jar_bytes(), "Paper-26.2-9.jar")
+            (app.server_dir / "Paper-26.2-9.jar").write_bytes(b"active")
+            app.jar_archive_dir.mkdir(parents=True)
+            archive = app.jar_archive_dir / "26.2"
+            archive.write_bytes(b"not a directory")
+
+            app.args.dry_run = True
+            app.stage_build(build)
+
+            output = "\n".join(app.logger.messages)
+            self.assertIn("retention deferred", output)
+            self.assertIn(str(archive), output)
+            self.assertEqual(archive.read_bytes(), b"not a directory")
+
     def test_staging_never_invokes_process_or_tmux_commands(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             app, build = self.make_app(
@@ -2210,6 +2411,28 @@ class NonDisruptiveStagingTests(unittest.TestCase):
                 app.last_launched_jar().path.name,
                 "Paper-26.2-9.jar",
             )
+
+    def test_staging_preview_distinguishes_existing_target_from_forced_download(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            content = executable_jar_bytes()
+            app, build = self.make_app(directory, content, "Paper-26.2-9.jar")
+            (app.server_dir / "Paper-26.2-9.jar").write_bytes(b"active")
+            (app.server_dir / "Paper-26.3-1.jar").write_bytes(b"other family")
+            target = app.server_dir / build.filename
+            target.write_bytes(content)
+            app.args.dry_run = True
+
+            for force in (False, True):
+                with self.subTest(force=force):
+                    app.args.force = force
+                    app.logger.messages.clear()
+                    app.stage_build(build)
+                    output = "\n".join(app.logger.messages)
+                    self.assertIn(f"would reuse {target.name}", output)
+                    self.assertNotIn("would atomically publish", output)
+                    self.assertEqual("would download" in output, force)
+                    self.assertEqual(target.read_bytes(), content)
+                    self.assertFalse(app.state_path.exists())
 
     def test_force_redownload_verifies_without_replacing_existing_target(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

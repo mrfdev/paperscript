@@ -12,6 +12,7 @@ import math
 import os
 import re
 import secrets
+import shlex
 import shutil
 import stat
 import subprocess
@@ -30,9 +31,9 @@ from urllib.request import Request, urlopen
 
 
 APP_NAME = "PaperScript"
-APP_VERSION = "5.2.1"
-APP_BUILD = "055"
-APP_RELEASE_DATE = "2026-12-27"
+APP_VERSION = "5.2.2"
+APP_BUILD = "056"
+APP_RELEASE_DATE = "2026-12-28"
 APP_RELEASE = f"{APP_VERSION} build {APP_BUILD}"
 API_ROOT = "https://fill.papermc.io/v3/projects/paper"
 PROJECT_URL = "https://github.com/mrfdev/PaperScript"
@@ -306,6 +307,9 @@ class JarInfo:
     version: str
     build: int
 
+    def retention_key(self) -> tuple[int, str, str]:
+        return (self.build, self.path.name.casefold(), self.path.name)
+
 
 @dataclass
 class BuildInfo:
@@ -359,6 +363,7 @@ class LauncherJarSelection:
     path: Path
     version: str
     build: int | None
+    marker_identity: tuple[int, ...]
 
     @property
     def is_numeric_build(self) -> bool:
@@ -990,7 +995,7 @@ def verify_paper_artifact_descriptor(descriptor: int, build: BuildInfo) -> Artif
 class Logger:
     def __init__(
         self,
-        log_path: Path,
+        log_path: Path | None,
         quiet: bool = False,
         use_color: bool = False,
         theme_name: str = "default",
@@ -999,7 +1004,8 @@ class Logger:
         self.quiet = quiet
         self.use_color = use_color
         self.theme = resolve_color_theme(theme_name)
-        ensure_directory(log_path.parent)
+        if log_path is not None:
+            ensure_directory(log_path.parent)
 
     def _console_text(self, message: str) -> str:
         if not self.use_color:
@@ -1035,7 +1041,7 @@ class Logger:
                 theme["value"],
             )
         if (
-            lower.startswith("use './paperscript.sh")
+            lower.startswith("use ")
             or lower.startswith("exact manual command:")
             or lower.startswith("release page:")
             or lower.startswith("for a stable overview")
@@ -1064,9 +1070,9 @@ class Logger:
         else:
             log_message = terminal_safe_text(str(message))
             console_message = self._console_text(log_message)
-        line = f"[{utc_now()}] {log_message}"
-        with self.log_path.open("a", encoding="utf-8") as handle:
-            handle.write(line + "\n")
+        if self.log_path is not None:
+            with self.log_path.open("a", encoding="utf-8") as handle:
+                handle.write(f"[{utc_now()}] {log_message}\n")
         if not self.quiet:
             print(console_message)
 
@@ -1106,6 +1112,7 @@ class PaperAPI:
         cache_dir: Path | None = None,
         cache_ttl_seconds: int = 300,
         cache_enabled: bool = True,
+        command_prefix: str = "./paperscript.sh",
     ) -> None:
         self.user_agent = user_agent
         self.timeout = timeout
@@ -1116,6 +1123,7 @@ class PaperAPI:
         self.cache_dir = cache_dir
         self.cache_ttl_seconds = max(0, int(cache_ttl_seconds))
         self.cache_enabled = cache_enabled
+        self.command_prefix = command_prefix
 
     def _log_http(self, message: str) -> None:
         if self.logger is not None and not self.logger.quiet:
@@ -1297,8 +1305,8 @@ class PaperAPI:
             if "version_not_found" in detail or "no version was found with the given identifier" in detail:
                 raise PaperScriptError(
                     f"Paper version '{version}' was not found by the API. "
-                    "Try './paperscript.sh list-versions --channels' to browse available versions, "
-                    "or './paperscript.sh experimental' for the latest experimental release."
+                    f"Try {self.command_prefix} list-versions --channels to browse available versions, "
+                    f"or {self.command_prefix} experimental for the latest experimental release."
                 ) from error
             raise
         builds = raw.get("builds") if isinstance(raw, dict) else raw
@@ -1547,6 +1555,7 @@ class PaperScriptApp:
         self.args = args
         self.script_dir = Path(__file__).resolve().parent
         self.server_dir = self._resolve_server_dir()
+        self.command_prefix = self._command_prefix()
         self.server_runtime_dir = self.server_dir / "paperscript"
         self.runtime_dir = self.server_runtime_dir
         self.last_launched_jar_marker_path = (
@@ -1570,7 +1579,8 @@ class PaperScriptApp:
             raise PaperScriptError(
                 f"PaperScript runtime path must be a directory, not {self.runtime_dir}."
             )
-        self.config = self._load_config()
+        preview_init = args.command == "init" and args.dry_run
+        self.config = self._load_config(persist=not preview_init)
         self.quiet_mode = bool(args.quiet or self.config.get("quiet"))
         self.no_color = bool(args.no_color or self.config.get("no_color"))
         self.color_theme_name = normalize_choice(self.config.get("color_theme"), set(COLOR_THEMES), "default")
@@ -1580,7 +1590,7 @@ class PaperScriptApp:
         self.log_path = self.configured_runtime_path("log_file")
         self.validate_runtime_layout()
         self.logger = Logger(
-            self.log_path,
+            None if preview_init else self.log_path,
             quiet=self.quiet_mode,
             use_color=supports_color(sys.stdout, no_color=self.no_color),
             theme_name=self.color_theme_name,
@@ -1590,11 +1600,12 @@ class PaperScriptApp:
             self.logger.warn(
                 f"Legacy central-checkout runtime file(s) were not reused for target {self.server_dir}: "
                 f"{legacy_paths}. Review them and manually copy any target-specific settings or state into "
-                f"{self.runtime_dir}; PaperScript created safe target-local defaults."
+                f"{self.runtime_dir}."
             )
-        ensure_directory(self.backups_dir)
-        ensure_directory(self.downloads_dir)
-        ensure_directory(self.metadata_cache_dir)
+        if not preview_init:
+            ensure_directory(self.backups_dir)
+            ensure_directory(self.downloads_dir)
+            ensure_directory(self.metadata_cache_dir)
         self.state = self._load_json(self.state_path)
         self.server_name = self.config.get("server_name")
         self.default_channel = str(self.config["default_channel"]).upper()
@@ -1622,7 +1633,7 @@ class PaperScriptApp:
         self.http_timeout = int(args.timeout) if args.timeout is not None else self.config["http_timeout_seconds"]
         if self.http_timeout < 1:
             raise PaperScriptError("--timeout must be at least 1 second.")
-        self.user_agent = self._resolve_user_agent()
+        self.user_agent = self._resolve_user_agent(persist=not preview_init)
         self.api = PaperAPI(
             self.user_agent,
             timeout=self.http_timeout,
@@ -1633,6 +1644,7 @@ class PaperScriptApp:
             cache_dir=self.metadata_cache_dir,
             cache_ttl_seconds=self.metadata_cache_ttl_seconds,
             cache_enabled=self.metadata_cache_enabled,
+            command_prefix=self.command_prefix,
         )
         self.tmux_session = (
             args.tmux_session
@@ -1653,7 +1665,7 @@ class PaperScriptApp:
     def force_example_for_current(self, current: JarInfo | None) -> str | None:
         if current is None or current.build < 0:
             return None
-        return f"./paperscript.sh --force download --version {current.version} --build {current.build}"
+        return f"{self.command_prefix} --force download --version {shlex.quote(current.version)} --build {current.build}"
 
     def tmux_session_available(self) -> bool:
         return run_command(["tmux", "has-session", "-t", self.tmux_session]).returncode == 0
@@ -1698,6 +1710,16 @@ class PaperScriptApp:
         rendered_value = color_text(value, theme["value"], True, bold=True)
         rendered_suffix = color_text(suffix, theme["key"], True) if suffix else ""
         return StyledConsoleText(f"{rendered_prefix}{rendered_value}{rendered_suffix}")
+
+    def _command_prefix(self) -> str:
+        launcher = self.script_dir.parent / "paperscript.sh"
+        if launcher.is_file() and os.access(launcher, os.X_OK):
+            command = ["./paperscript.sh" if Path.cwd() == launcher.parent else str(launcher)]
+        else:
+            command = ["python3", str(Path(__file__).resolve())]
+        if self.args.server_dir:
+            command.extend(["--server-dir", str(self.server_dir)])
+        return shlex.join(command)
 
     def _resolve_server_dir(self) -> Path:
         if self.args.server_dir:
@@ -1948,7 +1970,7 @@ class PaperScriptApp:
                     f"Config key {key!r} must be one of {expected}; PaperScript left config.json unchanged."
                 )
 
-    def _load_config(self) -> dict[str, Any]:
+    def _load_config(self, *, persist: bool = True) -> dict[str, Any]:
         raw = self._load_json(self.config_path)
         migrated = {key: value for key, value in raw.items() if key not in DEPRECATED_CONFIG_KEYS}
         allowed_keys = set(DEFAULT_CONFIG) | OPTIONAL_STRING_CONFIG_KEYS
@@ -1961,11 +1983,12 @@ class PaperScriptApp:
         merged = dict(DEFAULT_CONFIG)
         merged.update(migrated)
         self._validate_config(merged)
-        if raw != merged:
+        self.config_update_pending = not persist and raw != merged
+        if persist and raw != merged:
             self._save_json(self.config_path, merged)
         return merged
 
-    def _resolve_user_agent(self) -> str:
+    def _resolve_user_agent(self, *, persist: bool = True) -> str:
         configured = (
             self.args.user_agent
             or os.environ.get("PAPERSCRIPT_USER_AGENT")
@@ -1982,7 +2005,10 @@ class PaperScriptApp:
         if contact and sys.stdin.isatty():
             if not self.config.get("contact"):
                 self.config["contact"] = contact
-                self._save_json(self.config_path, self.config)
+                if persist:
+                    self._save_json(self.config_path, self.config)
+                else:
+                    self.config_update_pending = True
             return f"{APP_NAME}/{APP_VERSION} ({contact})"
 
         return DEFAULT_USER_AGENT
@@ -2136,7 +2162,7 @@ class PaperScriptApp:
             jar = self.strict_managed_jar_info(path, version)
             if jar is not None:
                 candidates.append(jar)
-        candidates.sort(key=lambda item: (item.build, item.path.name.casefold(), item.path.name), reverse=True)
+        candidates.sort(key=JarInfo.retention_key, reverse=True)
         return candidates
 
     def launcher_jar_selection(self) -> LauncherJarSelection:
@@ -2149,7 +2175,10 @@ class PaperScriptApp:
                 "Start the server once with the bundled 1MB-minecraft.sh, then retry."
             )
         try:
-            if marker.stat().st_size > 512:
+            marker_stat = marker.lstat()
+            if not stat.S_ISREG(marker_stat.st_mode):
+                raise PaperScriptError(f"Launcher marker is not a regular file: {marker}")
+            if marker_stat.st_size > 512:
                 raise PaperScriptError(f"Launcher marker is unexpectedly large: {marker}")
             raw_name = marker.read_text(encoding="utf-8")
         except (OSError, UnicodeError) as error:
@@ -2173,13 +2202,16 @@ class PaperScriptApp:
         if not stat.S_ISREG(metadata.st_mode):
             raise PaperScriptError(f"Launcher marker does not identify a regular file: {path}")
 
+        marker_identity = (
+            marker_stat.st_dev, marker_stat.st_ino, marker_stat.st_mtime_ns, marker_stat.st_ctime_ns,
+        )
         numeric = self.strict_managed_jar_info(path)
         if numeric is not None:
-            return LauncherJarSelection(numeric.path, numeric.version, numeric.build)
+            return LauncherJarSelection(numeric.path, numeric.version, numeric.build, marker_identity)
 
         legacy_match = LEGACY_JAR_PATTERN.fullmatch(name)
         if legacy_match and SAFE_VERSION_PATTERN.fullmatch(legacy_match.group(1)):
-            return LauncherJarSelection(path, legacy_match.group(1), None)
+            return LauncherJarSelection(path, legacy_match.group(1), None, marker_identity)
         raise PaperScriptError(
             f"Launcher marker {marker} does not identify an existing regular Paper jar with a safe version name."
         )
@@ -2257,6 +2289,8 @@ class PaperScriptApp:
         version: str,
         keep: int | None = None,
         staged_path: Path | None = None,
+        *,
+        preview_build: BuildInfo | None = None,
     ) -> JarRetentionPlan:
         keep_count = self.keep_server_jars if keep is None else int(keep)
         if keep_count < 2:
@@ -2265,6 +2299,11 @@ class PaperScriptApp:
             )
         last_launched = self.last_launched_jar(version)
         candidates = self.managed_server_jars(version)
+        if preview_build is not None:
+            target = self.stage_target_path(preview_build)
+            if not target.exists():
+                candidates.append(JarInfo(target, version, preview_build.build_id))
+                candidates.sort(key=JarInfo.retention_key, reverse=True)
         protected: list[Path] = [last_launched.path]
         launch_rollback = self.inflight_launcher_rollback_jar(version)
         if launch_rollback is not None and launch_rollback.path not in protected:
@@ -2320,18 +2359,16 @@ class PaperScriptApp:
                 )
             current = current.parent
 
-    def archive_server_jar(self, source: Path, version: str) -> Path:
-        jar = self.strict_managed_jar_info(source, version)
-        if jar is None:
+    def archive_destination(self, source: Path, version: str) -> tuple[Path, bool]:
+        """Check for an identical archived copy before previewing or moving a root JAR."""
+        if self.strict_managed_jar_info(source, version) is None:
             raise PaperScriptError(f"Refusing to archive a changed or unmanaged jar: {source}")
-        archive_dir = self.archive_directory_for_version(version)
-        ensure_directory(archive_dir)
-        self.validate_server_runtime_path(archive_dir)
-        destination = archive_dir / source.name
-
+        destination = self.archive_directory_for_version(version) / source.name
         if destination.is_symlink() or (destination.exists() and not destination.is_file()):
             raise PaperScriptError(f"Refusing to overwrite non-file jar archive destination: {destination}")
-        if destination.exists():
+        if not destination.exists():
+            return destination, False
+        try:
             before = source.lstat()
             source_sha = sha256_file(source)
             after = source.lstat()
@@ -2347,12 +2384,22 @@ class PaperScriptApp:
                 raise PaperScriptError(
                     f"Jar archive collision has different content; left both paths unchanged: {destination}"
                 )
+        except OSError as error:
+            raise PaperScriptError(f"Could not compare {source} with {destination}: {error}") from error
+        return destination, True
+
+    def archive_server_jar(self, source: Path, version: str) -> Path:
+        destination, duplicate = self.archive_destination(source, version)
+        archive_dir = destination.parent
+        if duplicate:
             self.fsync_archive_publish_chain(archive_dir)
             source.unlink()
             fsync_directory(self.server_dir)
             self.logger.log(f"Removed duplicate root jar already present in the archive: {source.name}")
             return destination
 
+        ensure_directory(archive_dir)
+        self.validate_server_runtime_path(archive_dir)
         before = source.lstat()
         descriptor, temporary_name = tempfile.mkstemp(
             dir=archive_dir,
@@ -2404,7 +2451,11 @@ class PaperScriptApp:
         archive_dir = self.archive_directory_for_version(version)
         archived: list[JarInfo] = []
         if archive_dir.exists():
-            for path in archive_dir.iterdir():
+            try:
+                children = list(archive_dir.iterdir())
+            except OSError as error:
+                raise PaperScriptError(f"Could not inspect JAR archive {archive_dir}: {error}") from error
+            for path in children:
                 if path.is_symlink():
                     continue
                 try:
@@ -2427,7 +2478,7 @@ class PaperScriptApp:
                 continue
             archived.append(JarInfo(destination, match.group(1), int(match.group(2))))
             known_paths.add(destination)
-        archived.sort(key=lambda item: (item.build, item.path.name.casefold(), item.path.name), reverse=True)
+        archived.sort(key=JarInfo.retention_key, reverse=True)
         return tuple(jar.path for jar in archived[self.keep_archived_jars :])
 
     def prune_managed_jar_archive(
@@ -2477,8 +2528,11 @@ class PaperScriptApp:
             raise PaperScriptError("The last-launched jar changed while retention was being planned; retry cleanup.")
         if dry_run:
             for source in plan.to_archive:
-                destination = self.archive_directory_for_version(plan.version) / source.name
-                self.logger.log(f"Dry run: would archive {source.name} to {destination}")
+                destination, duplicate = self.archive_destination(source, plan.version)
+                if duplicate:
+                    self.logger.log(f"Dry run: would remove duplicate {source.name} already archived at {destination}")
+                else:
+                    self.logger.log(f"Dry run: would archive {source.name} to {destination}")
             for path in plan.to_prune:
                 self.logger.log(
                     f"Dry run: would permanently prune archived Paper jar beyond the configured cap: {path}"
@@ -2560,7 +2614,8 @@ class PaperScriptApp:
         else:
             self.logger.log("Detected newest managed jar: none")
         self.log_command_hint(
-            "For a stable overview, run './paperscript.sh stable'. For a preview overview, run './paperscript.sh experimental'."
+            f"For a stable overview, run {self.command_prefix} stable. "
+            f"For a preview overview, run {self.command_prefix} experimental."
         )
 
     def list_versions(
@@ -2615,7 +2670,7 @@ class PaperScriptApp:
             self.logger.log(f"First failed version: {sample_version}")
             self.logger.log(f"First failure detail: {sample_error}")
             self.logger.log(
-                "Try './paperscript.sh --debug-http list-versions --channels --limit 10' for a smaller verbose retry."
+                f"Try {self.command_prefix} --debug-http list-versions --channels --limit 10 for a smaller verbose retry."
             )
 
     def latest_channel_summaries(self, version: str) -> list[str]:
@@ -2736,7 +2791,7 @@ class PaperScriptApp:
                     f"{current.version}; no download was performed."
                 )
                 self.log_command_hint(
-                    f"Inspect available channels with './paperscript.sh --no-metadata-cache inspect {current.version}'. "
+                    f"Inspect available channels with {self.command_prefix} --no-metadata-cache inspect {shlex.quote(current.version)}. "
                     "The update channel is set by check_latest_channel_only in paperscript/config.json; "
                     "default_channel only controls downloads without --channel.",
                     important=True,
@@ -2782,7 +2837,7 @@ class PaperScriptApp:
             f"No newer {update_channel} build is available, so no download was performed."
         )
         self.logger.log("If you want to re-check this jar anyway, run one of these:")
-        self.logger.log("  ./paperscript.sh --force update")
+        self.logger.log(f"  {self.command_prefix} --force update")
         exact_force = self.force_example_for_current(current)
         if exact_force:
             self.logger.log(f"  {exact_force}")
@@ -3014,34 +3069,35 @@ class PaperScriptApp:
         finally:
             os.close(descriptor)
 
-    def print_dry_run_summary(self, target_path: Path, current: JarInfo | None, build: BuildInfo) -> None:
+    def print_dry_run_summary(self, target_path: Path, build: BuildInfo, *, existing: bool) -> None:
         self.logger.log("Dry run: no server JAR or managed archive files were changed.")
-        self.logger.log(f"Dry run: would download {build.download_url}")
+        if existing:
+            self.logger.log(f"Dry run: would reuse {target_path.name}, which passed local JAR and API checks.")
+        if not existing or self.args.force:
+            self.logger.log(f"Dry run: would download {build.download_url}")
+            self.logger.log(
+                "Dry run: would preflight server-root write access, durable directory sync, and free disk reserve."
+            )
+            self.logger.log(f"Dry run: would download to a unique temporary file in {self.server_dir}")
+            self.logger.log(
+                "Dry run: would verify the on-disk size, SHA-256, executable JAR manifest/class, "
+                "and every ZIP entry CRC."
+            )
         self.logger.log(f"Dry run: expected size from API is {format_bytes(build.size)}")
         self.logger.log(f"Dry run: expected SHA-256 from API is {build.sha256}")
-        self.logger.log(
-            "Dry run: would preflight server-root write access, durable directory sync, and free disk reserve."
-        )
-        self.logger.log(f"Dry run: would download to a unique temporary file in {self.server_dir}")
-        self.logger.log(
-            "Dry run: would verify the on-disk size, SHA-256, executable JAR manifest/class, "
-            "and every ZIP entry CRC before publication."
-        )
-        self.logger.log(
-            f"Dry run: would atomically publish {target_path.name} without overwriting an existing path."
-        )
-        if target_path.exists():
+        if not existing:
             self.logger.log(
-                f"Dry run: {target_path.name} already exists and would only be accepted if its SHA-256 matches the API."
+                f"Dry run: would atomically publish {target_path.name} without overwriting an existing path."
             )
-        if current:
-            self.logger.log(f"Dry run: existing jar {current.path.name} would remain unchanged.")
         if self.reconcile_server_jars_after_stage:
-            self.logger.log(
-                f"Dry run: after staging, PaperScript would keep up to {self.keep_server_jars} steady-state "
-                "launcher/newest root jar roles plus any in-flight launcher rollback jar, and cap the "
-                f"per-version jar archive at {self.keep_archived_jars}."
-            )
+            try:
+                plan = self.plan_server_jar_retention(build.version, preview_build=build)
+                self.logger.log(f"Dry run: would keep in server root: {', '.join(path.name for path in plan.kept)}")
+                self.apply_server_jar_retention(plan, dry_run=True)
+            except PaperScriptError as error:
+                self.logger.log(f"Dry run: automatic server-root jar retention deferred: {error}")
+        else:
+            self.logger.log("Dry run: automatic server-root jar retention is disabled in config.")
         self.logger.log("Dry run: PaperScript would not stop, start, restart, or signal the server process.")
 
     def stage_build(
@@ -3260,10 +3316,6 @@ class PaperScriptApp:
                 self.logger.log("Cancelled newer-family staging.")
                 return
 
-        if self.args.dry_run:
-            self.print_dry_run_summary(target_path, current, build)
-            return
-
         if target_path.is_symlink() or (target_path.exists() and not target_path.is_file()):
             raise PaperScriptError(f"Refusing to replace a symlink or non-file staging target: {target_path}")
         existing_identity: tuple[int, int, int, int, str] | None = None
@@ -3279,7 +3331,7 @@ class PaperScriptApp:
                     f"validation ({error}). PaperScript will not overwrite a possibly active or "
                     "locally modified jar."
                 ) from error
-            if not force_requested:
+            if not force_requested and not self.args.dry_run:
                 self.logger.log(
                     f"Staged target {target_path.name} already matches the Paper API size and SHA-256 "
                     "and is an intact executable JAR; left it unchanged."
@@ -3294,6 +3346,12 @@ class PaperScriptApp:
                 existing_stat.st_mtime_ns,
                 existing_verification.sha256,
             )
+
+        if self.args.dry_run:
+            self.print_dry_run_summary(target_path, build, existing=existing_identity is not None)
+            return
+
+        if existing_identity is not None:
             self.logger.log(
                 f"Force re-download will verify fresh bytes for {target_path.name} without replacing the existing file."
             )
@@ -3469,7 +3527,7 @@ class PaperScriptApp:
             if not selected:
                 raise PaperScriptError(
                     f"Build #{build_id} was not found for version {version}. "
-                    f"Try './paperscript.sh inspect {version}' to see the available builds first."
+                    f"Try {self.command_prefix} inspect {shlex.quote(version)} to see the available builds first."
                 )
             self.stage_build(
                 selected,
@@ -3487,7 +3545,7 @@ class PaperScriptApp:
         if not selected:
             raise PaperScriptError(
                 f"No {channel.upper()} build was found for version {version}. "
-                f"Try './paperscript.sh inspect {version}' to see which channels exist."
+                f"Try {self.command_prefix} inspect {shlex.quote(version)} to see which channels exist."
             )
         self.stage_build(
             selected,
@@ -3496,6 +3554,13 @@ class PaperScriptApp:
             selection_policy=STAGE_SELECTION_LATEST_CHANNEL,
             required_channel=channel,
         )
+
+    def next_launcher_candidates(self, selection: LauncherJarSelection) -> list[JarInfo]:
+        """Return all files tied for the highest numeric build in the last launcher family."""
+        candidates = self.managed_server_jars(selection.version)
+        if not candidates:
+            return []
+        return [jar for jar in candidates if jar.build == candidates[0].build]
 
     def run_status(self) -> None:
         compact = self.effective_status_view() == "compact"
@@ -3517,15 +3582,13 @@ class PaperScriptApp:
         else:
             last_launched = None
 
-        launcher_family_jars = (
-            self.managed_server_jars(launcher_selection.version)
-            if launcher_selection is not None
-            else []
-        )
+        candidates = self.next_launcher_candidates(launcher_selection) if launcher_selection else []
+        next_launcher = candidates[0] if candidates else None
         if launcher_selection is None:
             next_launcher_status = "unknown; launcher identity unavailable"
-        elif launcher_family_jars:
-            next_launcher = launcher_family_jars[0]
+        elif len(candidates) > 1:
+            next_launcher_status = "ambiguous: " + ", ".join(jar.path.name for jar in candidates)
+        elif next_launcher is not None:
             if next_launcher.path == launcher_selection.path:
                 next_launcher_status = f"{next_launcher.path.name} (same as last selection)"
             elif launcher_selection.build is None:
@@ -3540,8 +3603,8 @@ class PaperScriptApp:
         if launcher_selection is not None:
             marker_state = self.jar_info_from_state(launcher_selection.path)
             status_current = (
-                launcher_family_jars[0]
-                if launcher_family_jars
+                next_launcher
+                if next_launcher is not None
                 else marker_state
                 if marker_state is not None
                 else JarInfo(
@@ -3678,13 +3741,17 @@ class PaperScriptApp:
             )
             self.log_command_hint(
                 f"After reviewing launcher/plugin compatibility, stage it explicitly with "
-                f"'./paperscript.sh download --version {latest_version} --channel {self.check_latest_channel_only}'."
+                f"{self.command_prefix} download --version {shlex.quote(latest_version)} --channel {self.check_latest_channel_only}."
             )
             update_relevant = True
-        self.log_command_hint(
-            "Use './paperscript.sh stable' to inspect the latest stable release, './paperscript.sh update' to stage "
-            f"the newest {update_channel} build for the launcher family, or './paperscript.sh --force update' to re-check it."
-        )
+        if self.should_show_command_hints():
+            self.logger.kv("Preview update", f"{self.command_prefix} update --dry-run")
+            if len(candidates) == 1:
+                self.logger.kv("Verify next selection", f"{self.command_prefix} verify --next")
+            if not compact:
+                self.logger.kv("Inspect stable release", f"{self.command_prefix} stable")
+                self.logger.kv(f"Stage latest {update_channel} build", f"{self.command_prefix} update")
+                self.logger.kv("Force re-check", f"{self.command_prefix} --force update")
         self.log_release_page(update_relevant)
 
         if self.status_show_all_channels and not compact:
@@ -3704,7 +3771,7 @@ class PaperScriptApp:
                 f"none newer than stable ({stable_version} build #{stable_build.build_id})",
             )
             self.log_command_hint(
-                f"Use './paperscript.sh inspect {stable_version}' to browse older beta or alpha channels for the current stable line."
+                f"Use {self.command_prefix} inspect {shlex.quote(stable_version)} to browse older beta or alpha channels for the current stable line."
             )
         else:
             latest_preview_version, latest_preview_build = latest_preview
@@ -3712,9 +3779,9 @@ class PaperScriptApp:
                 "Latest preview release",
                 f"{latest_preview_version} build #{latest_preview_build.build_id} ({latest_preview_build.channel})",
             )
-            self.log_command_hint(
-                "Use './paperscript.sh experimental' to inspect it, or './paperscript.sh experimental --download' to stage it."
-            )
+            if self.should_show_command_hints():
+                self.logger.kv("Inspect preview", f"{self.command_prefix} experimental")
+                self.logger.kv("Stage preview", f"{self.command_prefix} experimental --download")
         self.logger.kv(
             "Server-root jar retention",
             f"steady-state limit {self.keep_server_jars} for last-launched/newest roles; "
@@ -3735,18 +3802,18 @@ class PaperScriptApp:
         if backup_count > 0:
             if self.keep_backups >= 0 and backup_count > self.keep_backups:
                 self.log_command_hint(
-                    f"Run './paperscript.sh cleanup --backups --keep {self.keep_backups}' to trim older legacy backups, "
-                    "or './paperscript.sh cleanup --backups' to delete those legacy items.",
+                    f"Run {self.command_prefix} cleanup --backups --keep {self.keep_backups} to trim older legacy backups, "
+                    f"or {self.command_prefix} cleanup --backups to delete those legacy items.",
                     important=True,
                 )
             elif not compact:
                 self.log_command_hint(
-                    "Run './paperscript.sh cleanup --backups' to delete legacy backup items; the managed JAR archive is preserved."
+                    f"Run {self.command_prefix} cleanup --backups to delete legacy backup items while preserving the managed JAR archive."
                 )
         if metadata_cache_count > 0 and not compact:
             self.log_command_hint(
-                "Run './paperscript.sh cleanup --metadata-cache' to clear cached Paper API metadata, "
-                "or './paperscript.sh --no-metadata-cache ...' to bypass it for one run."
+                f"Run {self.command_prefix} cleanup --metadata-cache to clear cached Paper API metadata, "
+                f"or {self.command_prefix} --no-metadata-cache status to bypass it for one run."
             )
 
     def run_stable(self, download: bool = False) -> None:
@@ -3757,7 +3824,7 @@ class PaperScriptApp:
         if build.sha256:
             self.logger.log(f"Expected SHA-256: {build.sha256}")
         self.log_command_hint(
-            f"Exact manual command: ./paperscript.sh download --version {version} --build {build.build_id}"
+            f"Exact manual command: {self.command_prefix} download --version {shlex.quote(version)} --build {build.build_id}"
         )
         self.log_release_page(relevant=True)
         if download:
@@ -3781,7 +3848,8 @@ class PaperScriptApp:
                 f"No preview release newer than the current stable release was found. Stable is {stable_version} build #{stable_build.build_id}."
             )
             self.log_command_hint(
-                f"Use './paperscript.sh stable' for the current mainline release, or './paperscript.sh inspect {stable_version}' to browse older beta or alpha builds on that stable line."
+                f"Use {self.command_prefix} stable for the current mainline release, or "
+                f"{self.command_prefix} inspect {shlex.quote(stable_version)} to browse older beta or alpha builds on that stable line."
             )
             return
 
@@ -3793,7 +3861,7 @@ class PaperScriptApp:
         if build.sha256:
             self.logger.log(f"Expected SHA-256: {build.sha256}")
         self.log_command_hint(
-            f"Exact manual command: ./paperscript.sh download --version {version} --build {build.build_id}",
+            f"Exact manual command: {self.command_prefix} download --version {shlex.quote(version)} --build {build.build_id}",
             important=True,
         )
         self.log_release_page(relevant=True)
@@ -3872,14 +3940,35 @@ class PaperScriptApp:
                 f"Verify target {path} changed identity or contents during verification."
             )
 
-    def run_verify(self) -> None:
+    def run_verify(self, *, next_launch: bool = False) -> None:
         with self.server_mutation_lock():
-            self._run_verify_locked()
+            self._run_verify_locked(next_launch=next_launch)
 
-    def _run_verify_locked(self) -> None:
-        current = self.find_current_jar()
-        if not current:
-            raise PaperScriptError("No managed Paper jar was detected to verify.")
+    def verify_next_target(self, launcher: LauncherJarSelection) -> JarInfo:
+        candidates = self.next_launcher_candidates(launcher)
+        if not candidates:
+            raise PaperScriptError(
+                f"No numeric Paper jar was found for launcher family {launcher.version}. "
+                "verify --next requires a build number for an exact API lookup."
+            )
+        if len(candidates) > 1:
+            names = ", ".join(jar.path.name for jar in candidates)
+            raise PaperScriptError(f"Predicted next selection is ambiguous: {names}.")
+        return candidates[0]
+
+    def _run_verify_locked(self, *, next_launch: bool) -> None:
+        launcher = self.launcher_jar_selection() if next_launch else None
+        if launcher is not None:
+            current = self.verify_next_target(launcher)
+            self.logger.log(f"Verifying predicted next selection for launcher family {launcher.version}.")
+            subject = "predicted next jar"
+            digest_label = "Predicted next SHA-256"
+        else:
+            current = self.find_current_jar()
+            if current is None:
+                raise PaperScriptError("No managed Paper jar was detected to verify.")
+            subject = "newest managed jar"
+            digest_label = "Newest managed SHA-256"
 
         descriptor, target_identity = self.open_verify_target(current.path)
         try:
@@ -3892,7 +3981,7 @@ class PaperScriptApp:
             self.logger.log(
                 f"Verify target: {current.path.name} (version {current.version}, build #{current.build})"
             )
-            self.logger.log(f"Newest managed SHA-256: {current_sha}")
+            self.logger.log(f"{digest_label}: {current_sha}")
 
             state_jar = self.state.get("staged_jar") or self.state.get("current_jar")
             state_channel = self.state.get("staged_channel") or self.state.get("current_channel")
@@ -3911,13 +4000,13 @@ class PaperScriptApp:
                     (
                         "staging",
                         "Recorded SHA-256 from staging time",
-                        "Newest managed SHA-256 matches recorded staging SHA",
+                        f"{digest_label} matches recorded staging SHA",
                         state_current,
                     ),
                     (
                         "expected",
                         "Recorded expected SHA-256",
-                        "Newest managed SHA-256 matches recorded expected SHA",
+                        f"{digest_label} matches recorded expected SHA",
                         state_expected,
                     ),
                 )
@@ -3971,7 +4060,7 @@ class PaperScriptApp:
             self.logger.log(f"API expected SHA-256: {api_sha}")
             api_matches = secrets.compare_digest(current_sha, api_sha)
             self.logger.log(
-                f"Newest managed SHA-256 matches API expected SHA: {format_bool(api_matches)}"
+                f"{digest_label} matches API expected SHA: {format_bool(api_matches)}"
             )
             if not api_matches:
                 raise PaperScriptError(
@@ -3983,16 +4072,13 @@ class PaperScriptApp:
                 descriptor,
                 target_identity,
             )
-            final_current = self.find_current_jar()
-            if (
-                final_current is None
-                or final_current.path != current.path
-                or final_current.version != current.version
-                or final_current.build != current.build
-            ):
+            final_current = self.verify_next_target(launcher) if launcher else self.find_current_jar()
+            if launcher is not None and self.launcher_jar_selection() != launcher:
+                raise PaperScriptError("Verification failed: launcher marker changed during verification.")
+            if final_current != current:
                 final_name = final_current.path.name if final_current is not None else "none"
                 raise PaperScriptError(
-                    f"Verification failed: {current.path.name} is no longer the newest managed jar "
+                    f"Verification failed: {current.path.name} is no longer the {subject} "
                     f"(current selection: {final_name})."
                 )
             self.assert_verify_target_unchanged(
@@ -4001,7 +4087,7 @@ class PaperScriptApp:
                 target_identity,
             )
             self.logger.log(
-                "Verification succeeded: newest managed jar matches the fresh Paper API SHA-256."
+                f"Verification succeeded: {subject} matches the fresh Paper API SHA-256."
             )
         finally:
             os.close(descriptor)
@@ -4117,12 +4203,18 @@ class PaperScriptApp:
 
     def run_init(self) -> None:
         actions: list[str] = []
+        if not self.runtime_dir.exists():
+            actions.append(f"Create runtime directory {self.runtime_dir}")
         if not self.backups_dir.exists():
             actions.append(f"Create backup directory {self.backups_dir}")
         if not self.downloads_dir.exists():
             actions.append(f"Create downloads directory {self.downloads_dir}")
+        if not self.metadata_cache_dir.exists():
+            actions.append(f"Create metadata cache directory {self.metadata_cache_dir}")
         if not self.config_path.exists():
             actions.append(f"Create default config file {self.config_path}")
+        elif self.config_update_pending:
+            actions.append(f"Update config file {self.config_path}")
         if not self.state_path.exists():
             actions.append(f"Create empty state file {self.state_path}")
         if not self.log_path.exists():
@@ -4139,7 +4231,7 @@ class PaperScriptApp:
             self.logger.log(f"  - {action}")
 
         if self.args.dry_run:
-            self.logger.log("Dry run: no files were created.")
+            self.logger.log("Dry run: no files or directories were created or changed.")
             return
 
         if not self.args.yes and not prompt_yes_no("Proceed with init?", default=False, logger=self.logger):
@@ -4194,12 +4286,13 @@ class PaperScriptApp:
                     self.logger.log(f"Protected staged/newest jar: {path.name}")
             if not server_jar_plan.to_archive:
                 self.logger.log("No older matching server-root jars need to be archived.")
-            for path in server_jar_plan.to_archive:
-                self.logger.log(f"Will archive older server-root jar: {path.name}")
-            for path in server_jar_plan.to_prune:
-                self.logger.log(
-                    f"Will permanently prune archived Paper jar beyond the configured cap: {path}"
-                )
+            if not self.args.dry_run:
+                for path in server_jar_plan.to_archive:
+                    self.logger.log(f"Will archive older server-root jar: {path.name}")
+                for path in server_jar_plan.to_prune:
+                    self.logger.log(
+                        f"Will permanently prune archived Paper jar beyond the configured cap: {path}"
+                    )
 
         if self.args.dry_run:
             if server_jar_plan is not None:
@@ -4347,7 +4440,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Preview actions without downloading, moving, or pruning JARs. Config, logging, and metadata-cache writes may still occur.",
+        help="Preview JAR actions, including archive moves and deletions. Only init --dry-run guarantees no runtime writes.",
     )
     parser.add_argument(
         "--quiet",
@@ -4372,7 +4465,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     subparsers = parser.add_subparsers(dest="command")
 
-    subparsers.add_parser("update", help="Stage the latest build for the launcher-selected Paper family and configured channel (default STABLE).")
+    subparsers.add_parser(
+        "update",
+        help="Stage the latest build for the launcher-selected Paper family and configured channel (default STABLE).",
+        description="Use update --dry-run to preview downloads, retained JARs, archive moves and permanent deletions.",
+    )
     status_parser = subparsers.add_parser(
         "status",
         help="Show launcher, staged-JAR, retention, and release state.",
@@ -4389,12 +4486,19 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Force the full status view even if config defaults to compact.",
     )
-    subparsers.add_parser(
+    verify_parser = subparsers.add_parser(
         "verify",
         help=(
-            "Fail closed unless the newest managed jar matches its recorded digests and "
-            "a fresh exact-build Paper API SHA-256."
+            "Check the newest managed jar or the predicted next jar (--next) against "
+            "recorded digests and a fresh exact-build Paper API SHA-256."
         ),
+        description="Verify the newest managed jar across all versions by default.",
+    )
+    verify_parser.add_argument(
+        "--next",
+        dest="verify_next",
+        action="store_true",
+        help="Verify the highest numeric build in the last launcher marker's Minecraft version.",
     )
     stable_parser = subparsers.add_parser(
         "stable",
@@ -4515,9 +4619,10 @@ def build_parser() -> argparse.ArgumentParser:
     inspect_parser.add_argument("version", help="Minecraft version to inspect, for example 26.3 or 1.20.4")
 
     subparsers.add_parser("explore", help="Interactively pick a version, inspect it, and optionally stage it.")
-    init_parser = subparsers.add_parser(
+    subparsers.add_parser(
         "init",
         help="Create or repair the PaperScript runtime files in paperscript/ with confirmation.",
+        description="Use init --dry-run to preview setup without writing any files or directories.",
     )
 
     download_parser = subparsers.add_parser(
@@ -4550,7 +4655,7 @@ def main() -> int:
         elif args.command == "status":
             app.run_status()
         elif args.command == "verify":
-            app.run_verify()
+            app.run_verify(next_launch=args.verify_next)
         elif args.command == "stable":
             app.run_stable(download=args.download)
         elif args.command == "experimental":
