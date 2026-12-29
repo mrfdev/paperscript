@@ -66,7 +66,9 @@ Bounded Paper jar retention
 
 Validation and operator feedback
 
-- [ ] Add a read-only doctor command covering supported Java version, disk space,
+- [x] Show the launch plan, release source and recommended action in status, with
+      summary, compact and full views plus read-only offline and stale-cache reporting.
+- [x] Add a read-only doctor command covering supported Java version, disk space,
       permissions, API access, config/state validity, active and staged jars, and tmux
       identity without controlling the tmux session.
 - [x] Make verify fail closed: require a valid SHA-256 for production downloads and return
@@ -75,9 +77,8 @@ Validation and operator feedback
       available, staged, no-op, mismatch, degraded/API unavailable, and invalid config.
 - [ ] Review the Codex Security report.md Security Objectives and Assumptions sections,
       then reconcile accepted guarantees with repository documentation, tests, and deployment guidance.
-- [ ] Add offline/degraded status with stale-cache fallback, log rotation and severity/run
-      IDs, a --version option, and reproducible tagged releases with
-      checksummed artifacts.
+- [ ] Add log rotation and severity/run IDs, a --version option, and reproducible tagged
+      releases with checksummed artifacts.
 
 Tests
 

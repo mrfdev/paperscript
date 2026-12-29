@@ -20,20 +20,21 @@ import sys
 import tempfile
 import time
 import zipfile
+import zlib
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator, TextIO
+from typing import Any, Callable, Iterator, TextIO
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 
 APP_NAME = "PaperScript"
-APP_VERSION = "5.2.2"
-APP_BUILD = "056"
-APP_RELEASE_DATE = "2026-12-28"
+APP_VERSION = "5.3.0"
+APP_BUILD = "057"
+APP_RELEASE_DATE = "2026-12-29"
 APP_RELEASE = f"{APP_VERSION} build {APP_BUILD}"
 API_ROOT = "https://fill.papermc.io/v3/projects/paper"
 PROJECT_URL = "https://github.com/mrfdev/PaperScript"
@@ -52,6 +53,7 @@ JAR_MANIFEST_PATH = "META-INF/MANIFEST.MF"
 COMMAND_NAMES = {
     "update",
     "status",
+    "doctor",
     "verify",
     "stable",
     "experimental",
@@ -85,6 +87,15 @@ ANSI_BRIGHT_CYAN = "\033[96m"
 ANSI_MAGENTA = "\033[35m"
 ANSI_BRIGHT_WHITE = "\033[97m"
 ANSI_SGR_PATTERN = re.compile(r"\x1b\[[0-9;]*m")
+PASTEL_HEX = {
+    "key": "#93C5FD",
+    "success": "#A7E6BC",
+    "warning": "#FFD28F",
+    "error": "#FF9EAD",
+    "hint": "#CDB4FF",
+    "prompt": "#98E6E0",
+    "muted": "#A9B6C8",
+}
 COLOR_THEMES: dict[str, dict[str, str]] = {
     "default": {
         "key": ANSI_BRIGHT_CYAN,
@@ -182,7 +193,9 @@ Bounded Paper jar retention
 
 Validation and operator feedback
 
-- [ ] Add a read-only doctor command covering supported Java version, disk space,
+- [x] Show the launch plan, release source and recommended action in status, with
+      summary, compact and full views plus read-only offline and stale-cache reporting.
+- [x] Add a read-only doctor command covering supported Java version, disk space,
       permissions, API access, config/state validity, active and staged jars, and tmux
       identity without controlling the tmux session.
 - [x] Make verify fail closed: require a valid SHA-256 for production downloads and return
@@ -191,9 +204,8 @@ Validation and operator feedback
       available, staged, no-op, mismatch, degraded/API unavailable, and invalid config.
 - [ ] Review the Codex Security report.md Security Objectives and Assumptions sections,
       then reconcile accepted guarantees with repository documentation, tests, and deployment guidance.
-- [ ] Add offline/degraded status with stale-cache fallback, log rotation and severity/run
-      IDs, a --version option, and reproducible tagged releases with
-      checksummed artifacts.
+- [ ] Add log rotation and severity/run IDs, a --version option, and reproducible tagged
+      releases with checksummed artifacts.
 
 Tests
 
@@ -233,7 +245,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "quiet": False,
     "no_color": False,
     "color_theme": "default",
-    "default_status_view": "full",
+    "default_status_view": "summary",
     "command_hint_mode": "auto",
     "release_link_mode": "auto",
     "debug_http": False,
@@ -279,8 +291,8 @@ OPTIONAL_STRING_CONFIG_KEYS = {"server_name", "contact", "user_agent"}
 CONFIG_CHOICES = {
     "default_channel": {"ALPHA", "BETA", "STABLE", "RECOMMENDED"},
     "check_latest_channel_only": {"ALPHA", "BETA", "STABLE", "RECOMMENDED"},
-    "color_theme": set(COLOR_THEMES),
-    "default_status_view": {"full", "compact"},
+    "color_theme": set(COLOR_THEMES) | {"pastel"},
+    "default_status_view": {"summary", "full", "compact"},
     "command_hint_mode": {"auto", "always", "never"},
     "release_link_mode": {"auto", "always", "never"},
 }
@@ -370,6 +382,38 @@ class LauncherJarSelection:
         return self.build is not None
 
 
+@dataclass(frozen=True)
+class StatusReleases:
+    stable: BuildInfo | None
+    latest: BuildInfo | None
+    family: BuildInfo | None
+    preview: BuildInfo | None
+    stable_channels: dict[str, BuildInfo]
+
+
+@dataclass(frozen=True)
+class LauncherSettings:
+    version: str | None = None
+    minimum_java: int | None = None
+    custom_java: bool = False
+
+
+@dataclass(frozen=True)
+class LocalJars:
+    newest: JarInfo | None
+    launcher: LauncherJarSelection | None
+    marker_error: str | None
+    candidates: list[JarInfo]
+
+    @property
+    def next_jar(self) -> JarInfo | None:
+        return self.candidates[0] if len(self.candidates) == 1 else None
+
+    @property
+    def pending(self) -> bool:
+        return bool(self.launcher and self.next_jar and self.launcher.path != self.next_jar.path)
+
+
 class StyledConsoleText(str):
     """Console text containing only PaperScript-owned styling around sanitized text."""
 
@@ -449,10 +493,10 @@ def compare_versions(left: str, right: str) -> int:
     return 0
 
 
-def supports_color(stream: Any, no_color: bool = False) -> bool:
-    if no_color or os.environ.get("NO_COLOR"):
+def supports_color(stream: Any, no_color: bool = False, *, force: bool = False) -> bool:
+    if not getattr(stream, "isatty", lambda: False)():
         return False
-    return bool(getattr(stream, "isatty", lambda: False)())
+    return force or not (no_color or os.environ.get("NO_COLOR") or os.environ.get("TERM") == "dumb")
 
 
 def color_text(text: str, color: str, enabled: bool, bold: bool = False) -> str:
@@ -462,18 +506,9 @@ def color_text(text: str, color: str, enabled: bool, bold: bool = False) -> str:
     return f"{prefix}{text}{ANSI_RESET}"
 
 
-def style_key_value(
-    message: str,
-    enabled: bool,
-    label_color: str = "",
-    value_color: str = ANSI_BRIGHT_WHITE,
-) -> str:
-    if not enabled or ": " not in message:
-        return message
-    label, value = message.split(": ", 1)
-    label_prefix = label_color if label_color else ANSI_BRIGHT_CYAN
-    value_prefix = ANSI_BOLD + value_color
-    return f"{label_prefix}{label}:{ANSI_RESET} {value_prefix}{value}{ANSI_RESET}"
+def style_key_value(message: str, label_color: str, value_color: str) -> str:
+    label, _, value = message.partition(": ")
+    return f"{label_color}{label}:{ANSI_RESET} " + color_text(value, value_color, bool(value_color))
 
 
 def terminal_safe_text(text: str) -> str:
@@ -550,7 +585,7 @@ def prompt_choice(
 
 def parse_properties(path: Path) -> dict[str, str]:
     properties: dict[str, str] = {}
-    if not path.exists():
+    if path.is_symlink() or not path.is_file():
         return properties
     for raw_line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
         line = raw_line.strip()
@@ -619,10 +654,11 @@ def atomic_write_text(path: Path, content: str, mode: int = 0o600) -> None:
             temporary_path.unlink()
 
 
-def open_safe_cache_directory(path: Path) -> int | None:
+def open_safe_cache_directory(path: Path, *, create: bool = True) -> int | None:
     """Open one owner-controlled cache directory for descriptor-relative operations."""
     try:
-        path.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if create:
+            path.mkdir(parents=True, exist_ok=True, mode=0o700)
         before = path.lstat()
     except OSError:
         return None
@@ -757,6 +793,12 @@ def atomic_write_cache_text(
 
 
 def run_command(args: list[str]) -> subprocess.CompletedProcess[str]:
+    # A version probe must not run agents or startup options from the environment.
+    env = None
+    if args == ["java", "-version"]:
+        env = os.environ.copy()
+        for key in ("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"):
+            env.pop(key, None)
     try:
         return subprocess.run(
             args,
@@ -764,8 +806,11 @@ def run_command(args: list[str]) -> subprocess.CompletedProcess[str]:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            errors="replace",
+            timeout=5,
+            env=env,
         )
-    except (PermissionError, FileNotFoundError) as error:
+    except (OSError, subprocess.TimeoutExpired) as error:
         return subprocess.CompletedProcess(args, returncode=1, stdout="", stderr=str(error))
 
 
@@ -795,6 +840,13 @@ def format_duration(seconds: float) -> str:
     return f"{minutes}m {remainder:.1f}s"
 
 
+def format_age(seconds: float) -> str:
+    for divisor, unit in ((86400, "d"), (3600, "h"), (60, "m")):
+        if seconds >= divisor:
+            return f"{int(seconds / divisor)}{unit}"
+    return f"{int(seconds)}s"
+
+
 def format_rate(bytes_written: int, seconds: float) -> str:
     if seconds <= 0:
         return "instant"
@@ -810,6 +862,10 @@ def sha256_file(path: Path) -> str:
                 break
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def staging_reserve(size: int) -> int:
+    return max(STAGING_FREE_SPACE_RESERVE_BYTES, math.ceil(size * 0.10))
 
 
 def required_artifact_size(build: BuildInfo) -> int:
@@ -929,6 +985,12 @@ def verify_paper_artifact_descriptor(descriptor: int, build: BuildInfo) -> Artif
             f"Checksum mismatch for {build.filename}: expected {expected_sha256}, got {digest}"
         )
 
+    entry_count, main_class = inspect_jar_descriptor(descriptor, check_crc=True)
+    return ArtifactVerification(digest, descriptor_stat.st_size, entry_count, main_class)
+
+
+def inspect_jar_descriptor(descriptor: int, *, check_crc: bool) -> tuple[int, str]:
+    """Inspect the entry point without executing the JAR. Only expand all entries after trusted SHA verification."""
     try:
         with os.fdopen(os.dup(descriptor), "rb") as handle:
             handle.seek(0)
@@ -966,7 +1028,7 @@ def verify_paper_artifact_descriptor(descriptor: int, build: BuildInfo) -> Artif
                             f"JAR Main-Class entry {main_class_path} is not a Java class file."
                         )
 
-                corrupt_entry = archive.testzip()
+                corrupt_entry = archive.testzip() if check_crc else None
                 if corrupt_entry is not None:
                     raise PaperScriptError(
                         f"JAR CRC/decompression verification failed for entry {corrupt_entry!r}."
@@ -981,15 +1043,11 @@ def verify_paper_artifact_descriptor(descriptor: int, build: BuildInfo) -> Artif
         NotImplementedError,
         zipfile.BadZipFile,
         zipfile.LargeZipFile,
+        zlib.error,
     ) as error:
         raise PaperScriptError(f"Artifact is not an intact executable JAR: {error}") from error
 
-    return ArtifactVerification(
-        sha256=digest,
-        size=descriptor_stat.st_size,
-        entry_count=len(regular_entries),
-        main_class=main_class,
-    )
+    return len(regular_entries), main_class
 
 
 class Logger:
@@ -999,77 +1057,60 @@ class Logger:
         quiet: bool = False,
         use_color: bool = False,
         theme_name: str = "default",
+        force_color: bool = False,
     ) -> None:
         self.log_path = log_path
         self.quiet = quiet
         self.use_color = use_color
-        self.theme = resolve_color_theme(theme_name)
+        self.theme = resolve_color_theme(theme_name, force=force_color)
         if log_path is not None:
             ensure_directory(log_path.parent)
 
-    def _console_text(self, message: str) -> str:
+    def _console_text(self, message: str, tone: str | None = None) -> str:
         if not self.use_color:
             return message
-        lower = message.lower()
         theme = self.theme
-        if message.startswith("ERROR:") or "mismatch" in lower or "failed" in lower:
+        if tone:
+            return color_text(message, theme[tone], True)
+        if message.startswith("Dry run: "):
+            warning = message.startswith((
+                "Dry run: would permanently", "Dry run: would remove", "Dry run: automatic",
+                "Dry run: PaperScript would ask",
+            ))
+            return style_key_value(message, theme["warning" if warning else "hint"], "")
+        if message.startswith(("ERROR:", "Verification failed:", "Checksum mismatch")):
             return color_text(message, theme["error"], True, bold=True)
-        if (
-            lower.startswith("downloaded to")
-            or lower.startswith("staged:")
-            or lower.startswith("archived old server-root jar:")
-            or lower.startswith("backed up ")
-            or lower.startswith("cleanup finished:")
-        ):
-            return color_text(message, theme["success"], True, bold=True)
-        if "checksum verification: match" in lower:
-            return style_key_value(message, True, theme["success"], theme["value"])
-        if lower.startswith("update status:"):
-            return style_key_value(
-                message,
-                True,
-                theme["success"] if "latest stable build" in lower else theme["warning"],
-                theme["value"],
-            )
-        if lower.startswith("running server detected:"):
-            return style_key_value(message, True, theme["warning"], theme["value"])
-        if lower.startswith("tmux session available:"):
-            return style_key_value(
-                message,
-                True,
-                theme["success"] if lower.endswith("yes") else theme["warning"],
-                theme["value"],
-            )
-        if (
-            lower.startswith("use ")
-            or lower.startswith("exact manual command:")
-            or lower.startswith("release page:")
-            or lower.startswith("for a stable overview")
-            or lower.startswith("for an experimental overview")
-        ):
-            return color_text(message, theme["hint"], True, bold=True)
-        if (
-            lower.startswith("dry run:")
-            or "no newer stable build" in lower
-            or "no download was performed" in lower
-            or "cancelled" in lower
-            or "force" in lower
-            or "latest stable is" in lower
-            or "newer version available" in lower
-            or "would ask" in lower
-        ):
-            return color_text(message, theme["warning"], True, bold=True)
+        if message.startswith((
+            "Downloaded to", "Staged:", "Staged target ", "Re-downloaded and verified:",
+            "Archived old server-root jar:", "Backed up ", "Cleanup finished:", "Init finished.",
+            "Verification succeeded:", "JAR validation:", "PaperScript runtime is already initialized.",
+        )):
+            return color_text(message, theme["success"], True)
+        if message.startswith((
+            "Use ", "Exact manual command:", "Release page:", "Try ",
+        )):
+            return color_text(message, theme["hint"], True)
+        if message.startswith((
+            "Cancelled", "Automatic server-root jar retention deferred:", "Will permanently",
+            "Transient API error", "Transient network error", "A newer Minecraft family",
+            "A newer build exists", "Same-version build upgrades are disabled", "Force re-download",
+        )):
+            return color_text(message, theme["warning"], True)
+        if message.startswith((f"{APP_NAME} {APP_RELEASE}", "Channels for ")) or message in {"Storage", "Server details"}:
+            return color_text(message, theme["key"], True, bold=True)
+        if message.startswith(("Contacting Paper API", "Downloading Paper", "Verifying predicted")):
+            return color_text(message, theme["key"], True)
         if ": " in message:
-            return style_key_value(message, True, theme["key"], theme["value"])
+            return style_key_value(message, theme["key"], theme["value"])
         return message
 
-    def log(self, message: str) -> None:
+    def log(self, message: str, *, tone: str | None = None) -> None:
         if isinstance(message, StyledConsoleText):
             log_message = terminal_safe_text(plain_console_text(message))
             console_message = str(message)
         else:
             log_message = terminal_safe_text(str(message))
-            console_message = self._console_text(log_message)
+            console_message = self._console_text(log_message, tone)
         if self.log_path is not None:
             with self.log_path.open("a", encoding="utf-8") as handle:
                 handle.write(f"[{utc_now()}] {log_message}\n")
@@ -1080,13 +1121,17 @@ class Logger:
         self.log(f"ERROR: {message}")
 
     def warn(self, message: str) -> None:
-        self.log(message)
+        self.log(message, tone="warning")
 
     def info(self, message: str) -> None:
-        self.log(message)
+        self.log(message, tone="key")
 
-    def kv(self, label: str, value: str, width: int = 28) -> None:
-        self.log(f"{label:<{width}}: {value}")
+    def paint(self, text: str, tone: str, *, bold: bool = False) -> str:
+        return color_text(terminal_safe_text(text), self.theme[tone], self.use_color and bool(self.theme[tone]), bold=bold)
+
+    def kv(self, label: str, value: str, width: int = 28, *, tone: str = "value") -> None:
+        key = self.paint(f"{label:<{width}}:", "key")
+        self.log(StyledConsoleText(f"{key} {self.paint(value, tone)}"))
 
     def prompt_input(self, message: str) -> str:
         if not sys.stdin.isatty():
@@ -1098,6 +1143,32 @@ class Logger:
             return input(color_text(safe_message, self.theme["prompt"], self.use_color, bold=True))
         except EOFError as error:
             raise PaperScriptError("Input stream closed while waiting for a reply. PaperScript cancelled the prompt.") from error
+
+
+class DoctorReport:
+    TONES = {"PASS": "success", "WARN": "warning", "FAIL": "error", "SKIP": "muted"}
+
+    def __init__(self, logger: Logger) -> None:
+        self.logger = logger
+        self.counts = dict.fromkeys(self.TONES, 0)
+
+    def add(self, result: str, check: str, detail: str) -> None:
+        self.counts[result] += 1
+        tone = self.TONES[result]
+        badge = self.logger.paint(f"[{result}]", tone, bold=True)
+        label = self.logger.paint(f"{check}:", "key" if result == "PASS" else tone)
+        self.logger.log(StyledConsoleText(f"{badge} {label} {terminal_safe_text(detail)}"))
+
+    def finish(self) -> int:
+        totals = []
+        for result, word in (("PASS", "passed"), ("WARN", "warning"), ("FAIL", "failure"), ("SKIP", "skipped")):
+            count = self.counts[result]
+            if result in {"WARN", "FAIL"} and count != 1:
+                word += "s"
+            tone = self.TONES[result] if count else "muted"
+            totals.append(self.logger.paint(f"{count} {word}", tone, bold=bool(count)))
+        self.logger.log(StyledConsoleText("Doctor: " + ", ".join(totals) + "."))
+        return int(self.counts["FAIL"] > 0)
 
 
 class PaperAPI:
@@ -1123,6 +1194,8 @@ class PaperAPI:
         self.cache_dir = cache_dir
         self.cache_ttl_seconds = max(0, int(cache_ttl_seconds))
         self.cache_enabled = cache_enabled
+        self.oldest_cache_age: float | None = None
+        self.used_live_metadata = False
         self.command_prefix = command_prefix
 
     def _log_http(self, message: str) -> None:
@@ -1133,10 +1206,10 @@ class PaperAPI:
         safe_label = re.sub(r"[^A-Za-z0-9._-]+", "_", label.strip())
         return f"{safe_label}.json"
 
-    def _open_cache_directory(self) -> int | None:
+    def _open_cache_directory(self, *, create: bool = True) -> int | None:
         if not self.cache_enabled or self.cache_dir is None:
             return None
-        return open_safe_cache_directory(self.cache_dir)
+        return open_safe_cache_directory(self.cache_dir, create=create)
 
     def _cache_path(self, label: str) -> Path | None:
         directory_descriptor = self._open_cache_directory()
@@ -1145,8 +1218,9 @@ class PaperAPI:
         os.close(directory_descriptor)
         return self.cache_dir / self._cache_leaf_name(label)
 
-    def _load_cache(self, label: str) -> Any | None:
-        directory_descriptor = self._open_cache_directory()
+    def _read_cache_entry(self, label: str) -> tuple[Any, float] | None:
+        """Read a safe cache record without creating the directory or applying a freshness policy."""
+        directory_descriptor = self._open_cache_directory(create=False)
         if directory_descriptor is None:
             return None
         try:
@@ -1157,7 +1231,7 @@ class PaperAPI:
             if cache_text is None:
                 return None
             payload = json.loads(cache_text)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             return None
         finally:
             os.close(directory_descriptor)
@@ -1172,11 +1246,25 @@ class PaperAPI:
         except (OverflowError, ValueError):
             return None
         now = time.time()
-        if not math.isfinite(cached_at_float) or cached_at_float > now:
+        if not math.isfinite(cached_at_float) or not 0 < cached_at_float <= now or data is None:
             return None
-        age_seconds = now - cached_at_float
+        return data, now - cached_at_float
+
+    def _load_cache(self, label: str, *, parse: Callable[[Any], Any] | None = None) -> Any | None:
+        entry = self._read_cache_entry(label)
+        if entry is None:
+            return None
+        data, age_seconds = entry
         if age_seconds > self.cache_ttl_seconds:
             return None
+        if parse:
+            try:
+                data = parse(data)
+            except PaperScriptError:
+                return None
+            if not data:
+                return None
+        self.oldest_cache_age = max(self.oldest_cache_age or 0, age_seconds)
         if self.debug_http:
             self._log_http(f"Using cached metadata ({format_duration(age_seconds)}) for {label}")
         return data
@@ -1215,7 +1303,10 @@ class PaperAPI:
                     )
                 break
             except HTTPError as error:
-                detail_raw = error.read().decode("utf-8", errors="ignore") if hasattr(error, "read") else ""
+                try:
+                    detail_raw = error.read(4096).decode("utf-8", errors="ignore")
+                except (OSError, http.client.HTTPException):
+                    detail_raw = ""
                 if error.code in TRANSIENT_HTTP_CODES and attempt < self.retries:
                     wait_seconds = self.retry_backoff_seconds * (2 ** attempt)
                     self._log_http(
@@ -1230,33 +1321,57 @@ class PaperAPI:
                 if error.code in TRANSIENT_HTTP_CODES:
                     message += " The Paper API or Cloudflare may be having a temporary issue; please retry."
                 raise PaperScriptError(message) from error
-            except URLError as error:
+            except (OSError, http.client.HTTPException) as error:
+                reason = error.reason if isinstance(error, URLError) else str(error)
                 if attempt < self.retries:
                     wait_seconds = self.retry_backoff_seconds * (2 ** attempt)
                     self._log_http(
-                        f"Transient network error for {url}: {error.reason}. Retrying in {wait_seconds:.1f}s..."
+                        f"Transient network error for {url}: {reason}. Retrying in {wait_seconds:.1f}s..."
                     )
                     time.sleep(wait_seconds)
                     continue
-                raise PaperScriptError(f"API request failed for {url}: {error.reason}") from error
+                raise PaperScriptError(f"API request failed for {url}: {reason}") from error
+            except ValueError as error:
+                raise PaperScriptError(f"API request or response used invalid text for {url}") from error
 
         try:
             data = json.loads(payload)
-        except json.JSONDecodeError as error:
+        except (ValueError, RecursionError) as error:
             raise PaperScriptError(f"API returned invalid JSON for {url}") from error
 
         if isinstance(data, dict) and data.get("ok") is False:
             raise PaperScriptError(data.get("message") or f"API returned an error for {url}")
         return data
 
+    def _metadata(
+        self, label: str, url: str, parse: Callable[[Any], list], *, use_cache: bool,
+    ) -> list:
+        """Only reuse or replace metadata after validating its response shape."""
+        cached = self._load_cache(label, parse=parse) if use_cache else None
+        if cached is not None:
+            return cached
+        raw = self._request_json(url)
+        data = parse(raw)
+        self.used_live_metadata = True
+        if data:
+            self._save_cache(label, raw)
+        return data
+
     def get_project_versions(self, *, use_cache: bool = True) -> list[dict[str, Any]]:
-        cached = self._load_cache("versions") if use_cache else None
-        rich = cached if cached is not None else self._request_json(f"{API_ROOT}/versions")
-        if cached is None:
-            self._save_cache("versions", rich)
+        versions = self._metadata("versions", f"{API_ROOT}/versions", self.parse_versions, use_cache=use_cache)
+        if not versions:
+            versions = self._metadata("project-root", API_ROOT, self.parse_versions, use_cache=use_cache)
+        if not versions:
+            raise PaperScriptError("The Paper API returned no usable versions.")
+        return sorted(versions, key=lambda item: parse_version(item["id"]).key(), reverse=True)
+
+    @staticmethod
+    def parse_versions(rich: Any) -> list[dict[str, Any]]:
+        versions: list[dict[str, Any]] = []
         if isinstance(rich, dict) and isinstance(rich.get("versions"), list):
-            versions: list[dict[str, Any]] = []
             for item in rich["versions"]:
+                if not isinstance(item, dict) or not isinstance(item.get("version", {}), dict):
+                    raise PaperScriptError("Unexpected Paper version entry.")
                 version_info = item.get("version", {})
                 version_id = (
                     version_info.get("id")
@@ -1265,6 +1380,8 @@ class PaperAPI:
                 )
                 if not version_id:
                     continue
+                if not isinstance(version_id, str) or len(version_id) > 200 or not SAFE_VERSION_PATTERN.fullmatch(version_id):
+                    raise PaperScriptError("Invalid Paper version identifier.")
                 normalized = dict(item)
                 normalized["id"] = version_id
                 normalized["group"] = version_info.get("group") or item.get("group") or guess_version_group(version_id)
@@ -1276,30 +1393,24 @@ class PaperAPI:
                 if isinstance(java_version, dict) and java_version.get("minimum"):
                     normalized["minimumJavaVersion"] = java_version["minimum"]
                 versions.append(normalized)
-            if versions:
-                return sorted(versions, key=lambda item: parse_version(item["id"]).key(), reverse=True)
-
-        cached_simple = self._load_cache("project-root") if use_cache else None
-        simple = cached_simple if cached_simple is not None else self._request_json(API_ROOT)
-        if cached_simple is None:
-            self._save_cache("project-root", simple)
-        raw_versions = simple.get("versions", {})
-        flattened: list[dict[str, Any]] = []
-        if isinstance(raw_versions, dict):
-            for group, items in raw_versions.items():
+        elif isinstance(rich, dict) and isinstance(rich.get("versions"), dict):
+            for group, items in rich["versions"].items():
+                if not isinstance(items, list):
+                    raise PaperScriptError("Unexpected Paper version group.")
                 for version_id in items:
-                    flattened.append({"id": version_id, "group": group})
-        return sorted(flattened, key=lambda item: parse_version(item["id"]).key(), reverse=True)
+                    if not isinstance(version_id, str) or len(version_id) > 200 or not SAFE_VERSION_PATTERN.fullmatch(version_id):
+                        raise PaperScriptError("Invalid Paper version identifier.")
+                    versions.append({"id": version_id, "group": group})
+        return versions
 
     def get_builds(self, version: str, *, use_cache: bool = True) -> list[BuildInfo]:
         if not SAFE_VERSION_PATTERN.fullmatch(version):
             raise PaperScriptError(f"Unsafe Paper version identifier: {version!r}")
         try:
-            cache_label = f"builds-{version}"
-            cached = self._load_cache(cache_label) if use_cache else None
-            raw = cached if cached is not None else self._request_json(f"{API_ROOT}/versions/{version}/builds")
-            if cached is None:
-                self._save_cache(cache_label, raw)
+            return self._metadata(
+                f"builds-{version}", f"{API_ROOT}/versions/{version}/builds",
+                lambda raw: self.parse_builds(version, raw), use_cache=use_cache,
+            )
         except PaperScriptError as error:
             detail = str(error).lower()
             if "version_not_found" in detail or "no version was found with the given identifier" in detail:
@@ -1309,6 +1420,9 @@ class PaperAPI:
                     f"or {self.command_prefix} experimental for the latest experimental release."
                 ) from error
             raise
+
+    @staticmethod
+    def parse_builds(version: str, raw: Any) -> list[BuildInfo]:
         builds = raw.get("builds") if isinstance(raw, dict) else raw
         if not isinstance(builds, list):
             raise PaperScriptError(f"Unexpected build payload for version {version}")
@@ -1317,10 +1431,15 @@ class PaperAPI:
         for item in builds:
             if not isinstance(item, dict):
                 continue
-            download = item.get("downloads", {}).get("server:default", {})
+            downloads = item.get("downloads")
+            download = downloads.get("server:default") if isinstance(downloads, dict) else None
             build_id = item.get("id") or item.get("number") or item.get("build")
-            if build_id is None or not download.get("url"):
+            if not isinstance(download, dict) or not download.get("url"):
                 continue
+            if not re.fullmatch(r"[0-9]{1,18}", str(build_id)):
+                raise PaperScriptError(f"Invalid Paper build number for version {version}.")
+            checksums = download.get("checksums")
+            size = download.get("size")
             normalized.append(
                 BuildInfo(
                     version=version,
@@ -1328,13 +1447,29 @@ class PaperAPI:
                     channel=str(item.get("channel", "UNKNOWN")).upper(),
                     download_name=str(download.get("name") or f"Paper-{version}-{build_id}.jar"),
                     download_url=str(download["url"]),
-                    sha256=download.get("checksums", {}).get("sha256"),
-                    size=download.get("size"),
+                    sha256=checksums.get("sha256") if isinstance(checksums, dict) else None,
+                    size=size if type(size) is int and size > 0 else None,
                     created_at=item.get("createdAt") or item.get("time"),
                 )
             )
+        if builds and not normalized:
+            raise PaperScriptError(f"Unexpected build payload for version {version}")
         normalized.sort(key=lambda item: item.build_id, reverse=True)
         return normalized
+
+    def last_known_build(self, version: str, channel: str) -> tuple[BuildInfo, float] | None:
+        """Display-only history for status. Never used to select, stage or verify a JAR."""
+        if not SAFE_VERSION_PATTERN.fullmatch(version):
+            return None
+        entry = self._read_cache_entry(f"builds-{version}")
+        if entry is None:
+            return None
+        raw, age = entry
+        try:
+            builds = self.parse_builds(version, raw)
+        except PaperScriptError:
+            return None
+        return next(((build, age) for build in builds if build.channel == channel), None)
 
     def get_latest_build(
         self,
@@ -1491,9 +1626,25 @@ def normalize_choice(value: Any, allowed: set[str], default: str) -> str:
     return default
 
 
-def resolve_color_theme(name: Any) -> dict[str, str]:
-    normalized = normalize_choice(name, set(COLOR_THEMES), "default")
-    return COLOR_THEMES[normalized]
+def resolve_color_theme(name: Any, *, force: bool = False) -> dict[str, str]:
+    normalized = normalize_choice(name, CONFIG_CHOICES["color_theme"], "default")
+    truecolor = (
+        force or normalized == "pastel"
+        or os.environ.get("COLORTERM", "").lower() in {"truecolor", "24bit"}
+        or os.environ.get("TERM_PROGRAM") in {"iTerm.app", "WezTerm", "vscode", "ghostty"}
+        or os.environ.get("TERM", "").endswith(("-direct", "-truecolor"))
+    )
+    if not truecolor or normalized == "high-contrast":
+        return {**COLOR_THEMES[normalized], "muted": ANSI_DIM}
+    # Leave ordinary text in the terminal's own foreground for readability.
+    palette = dict(PASTEL_HEX)
+    if normalized == "soft":
+        palette["key"] = "#9DDCD9"
+    theme = {"value": ""}
+    for role, hex_color in palette.items():
+        red, green, blue = bytes.fromhex(hex_color[1:])
+        theme[role] = f"\033[38;2;{red};{green};{blue}m"
+    return theme
 
 
 def summarize_http_detail(detail: str) -> str:
@@ -1506,7 +1657,7 @@ def summarize_http_detail(detail: str) -> str:
 
 
 def normalize_global_options(argv: list[str]) -> list[str]:
-    global_flags = {"--yes", "--force", "--dry-run", "--quiet", "--no-color"}
+    global_flags = {"--yes", "--force", "--dry-run", "--quiet", "--color", "--no-color", "--no-metadata-cache", "--debug-http"}
     global_value_options = {"--server-dir", "--user-agent", "--tmux-session", "--contact", "--timeout"}
     command_index: int | None = None
     for index, token in enumerate(argv):
@@ -1579,34 +1730,51 @@ class PaperScriptApp:
             raise PaperScriptError(
                 f"PaperScript runtime path must be a directory, not {self.runtime_dir}."
             )
-        preview_init = args.command == "init" and args.dry_run
-        self.config = self._load_config(persist=not preview_init)
+        read_only = args.offline or args.command == "doctor" or (args.command == "init" and args.dry_run)
+        if (args.offline or args.command == "doctor") and not self.server_dir.is_dir():
+            raise PaperScriptError(f"Server directory does not exist or is not a directory: {self.server_dir}")
+        self.config_error = self.state_error = None
+        try:
+            self.config = self._load_config(persist=not read_only)
+        except PaperScriptError as error:
+            if args.command != "doctor":
+                raise
+            self.config_error = str(error)
+            self.config = dict(DEFAULT_CONFIG)
         self.quiet_mode = bool(args.quiet or self.config.get("quiet"))
         self.no_color = bool(args.no_color or self.config.get("no_color"))
-        self.color_theme_name = normalize_choice(self.config.get("color_theme"), set(COLOR_THEMES), "default")
+        self.color_theme_name = self.config["color_theme"].lower()
+        self.force_color = args.color or (self.color_theme_name == "pastel" and not self.no_color)
         self.backups_dir = self.configured_runtime_path("backup_dir")
         self.downloads_dir = self.configured_runtime_path("downloads_dir")
         self.metadata_cache_dir = self.configured_runtime_path("metadata_cache_dir")
         self.log_path = self.configured_runtime_path("log_file")
         self.validate_runtime_layout()
         self.logger = Logger(
-            None if preview_init else self.log_path,
+            None if read_only else self.log_path,
             quiet=self.quiet_mode,
-            use_color=supports_color(sys.stdout, no_color=self.no_color),
+            use_color=supports_color(sys.stdout, no_color=self.no_color, force=self.force_color),
             theme_name=self.color_theme_name,
+            force_color=self.force_color,
         )
-        if self.legacy_runtime_files:
+        if self.legacy_runtime_files and not read_only:
             legacy_paths = ", ".join(str(path) for path in self.legacy_runtime_files)
             self.logger.warn(
                 f"Legacy central-checkout runtime file(s) were not reused for target {self.server_dir}: "
                 f"{legacy_paths}. Review them and manually copy any target-specific settings or state into "
                 f"{self.runtime_dir}."
             )
-        if not preview_init:
+        if not read_only:
             ensure_directory(self.backups_dir)
             ensure_directory(self.downloads_dir)
             ensure_directory(self.metadata_cache_dir)
-        self.state = self._load_json(self.state_path)
+        try:
+            self.state = self._load_json(self.state_path)
+        except PaperScriptError as error:
+            if args.command != "doctor":
+                raise
+            self.state_error = str(error)
+            self.state = {}
         self.server_name = self.config.get("server_name")
         self.default_channel = str(self.config["default_channel"]).upper()
         self.check_latest_channel_only = str(self.config["check_latest_channel_only"]).upper()
@@ -1620,7 +1788,7 @@ class PaperScriptApp:
         self.confirm_before_downgrade = self.config["confirm_before_downgrade"]
         self.auto_detect_server_by_port = self.config["auto_detect_server_by_port"]
         self.fallback_process_detection = self.config["fallback_process_detection"]
-        self.default_status_view = normalize_choice(self.config.get("default_status_view"), {"full", "compact"}, "full")
+        self.default_status_view = self.config["default_status_view"].lower()
         self.command_hint_mode = normalize_choice(self.config.get("command_hint_mode"), {"auto", "always", "never"}, "auto")
         self.release_link_mode = normalize_choice(self.config.get("release_link_mode"), {"auto", "always", "never"}, "auto")
         self.debug_http = bool(args.debug_http or self.config.get("debug_http"))
@@ -1633,7 +1801,7 @@ class PaperScriptApp:
         self.http_timeout = int(args.timeout) if args.timeout is not None else self.config["http_timeout_seconds"]
         if self.http_timeout < 1:
             raise PaperScriptError("--timeout must be at least 1 second.")
-        self.user_agent = self._resolve_user_agent(persist=not preview_init)
+        self.user_agent = self._resolve_user_agent(persist=not read_only)
         self.api = PaperAPI(
             self.user_agent,
             timeout=self.http_timeout,
@@ -1643,7 +1811,7 @@ class PaperScriptApp:
             retry_backoff_seconds=self.http_retry_backoff_seconds,
             cache_dir=self.metadata_cache_dir,
             cache_ttl_seconds=self.metadata_cache_ttl_seconds,
-            cache_enabled=self.metadata_cache_enabled,
+            cache_enabled=self.metadata_cache_enabled and args.command != "doctor",
             command_prefix=self.command_prefix,
         )
         self.tmux_session = (
@@ -1668,14 +1836,10 @@ class PaperScriptApp:
         return f"{self.command_prefix} --force download --version {shlex.quote(current.version)} --build {current.build}"
 
     def tmux_session_available(self) -> bool:
-        return run_command(["tmux", "has-session", "-t", self.tmux_session]).returncode == 0
+        return run_command(["tmux", "has-session", "-t", f"={self.tmux_session}"]).returncode == 0
 
     def effective_status_view(self) -> str:
-        if getattr(self.args, "status_full", False):
-            return "full"
-        if getattr(self.args, "status_compact", False):
-            return "compact"
-        return self.default_status_view
+        return self.args.status_view or self.default_status_view
 
     def should_show_command_hints(self, important: bool = False) -> bool:
         if self.command_hint_mode == "always":
@@ -1693,7 +1857,7 @@ class PaperScriptApp:
 
     def log_command_hint(self, message: str, important: bool = False) -> None:
         if self.should_show_command_hints(important):
-            self.logger.log(message)
+            self.logger.log(message, tone="hint")
 
     def log_release_page(self, relevant: bool = False) -> None:
         if self.should_show_release_link(relevant):
@@ -1830,6 +1994,8 @@ class PaperScriptApp:
             )
 
     def _load_json(self, path: Path) -> dict[str, Any]:
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise PaperScriptError(f"Expected a regular, non-symlink JSON file at {path}.")
         if not path.exists():
             return {}
         try:
@@ -1841,6 +2007,8 @@ class PaperScriptApp:
                 f"JSON file {path} is malformed at line {error.lineno}, column {error.colno}; "
                 "PaperScript left it unchanged."
             ) from error
+        except (ValueError, RecursionError) as error:
+            raise PaperScriptError(f"Invalid JSON data in {path}. PaperScript left it unchanged.") from error
         if not isinstance(payload, dict):
             raise PaperScriptError(f"JSON file {path} must contain an object; PaperScript left it unchanged.")
         return payload
@@ -1874,7 +2042,7 @@ class PaperScriptApp:
                 )
         for key in sorted(STRING_CONFIG_KEYS):
             value = config.get(key)
-            if not isinstance(value, str) or not value.strip():
+            if not isinstance(value, str) or not value.strip() or "\0" in value:
                 raise PaperScriptError(
                     f"Config key {key!r} must be a non-empty string; PaperScript left config.json unchanged."
                 )
@@ -2096,8 +2264,8 @@ class PaperScriptApp:
 
         # Compatibility fallback for a legacy/custom non-numeric jar explicitly recorded in state.
         state_name = self.state.get("staged_jar") or self.state.get("current_jar")
-        if state_name:
-            state_path = self.server_dir / str(state_name)
+        if isinstance(state_name, str) and state_name and "\0" not in state_name and Path(state_name).name == state_name:
+            state_path = self.server_dir / state_name
             if state_path.parent == self.server_dir and not state_path.is_symlink() and state_path.is_file():
                 return self.jar_info_from_state(state_path)
         return None
@@ -2187,6 +2355,7 @@ class PaperScriptApp:
         if (
             not name
             or name != Path(name).name
+            or terminal_safe_text(name) != name
             or "/" in name
             or "\\" in name
             or len(raw_name.splitlines()) != 1
@@ -2770,7 +2939,7 @@ class PaperScriptApp:
         if current is None:
             self.logger.log(
                 f"No managed Paper jar detected. Latest {update_channel} is version {latest_overall_version} "
-                f"build #{latest_overall_build.build_id}."
+                f"build #{latest_overall_build.build_id}.", tone="warning",
             )
             return UpdateSelection(
                 latest_overall_build,
@@ -2788,7 +2957,7 @@ class PaperScriptApp:
             if latest_build is None:
                 self.logger.log(
                     f"No {self.check_latest_channel_only} build was found for the selected Minecraft version "
-                    f"{current.version}; no download was performed."
+                    f"{current.version}; no download was performed.", tone="warning",
                 )
                 self.log_command_hint(
                     f"Inspect available channels with {self.command_prefix} --no-metadata-cache inspect {shlex.quote(current.version)}. "
@@ -2817,7 +2986,8 @@ class PaperScriptApp:
             )
             self.logger.log(
                 f"The {update_basis} server family is {current_description}. "
-                f"Latest {update_channel} build for that version is #{latest_build.build_id}."
+                f"Latest {update_channel} build for that version is #{latest_build.build_id}.",
+                tone="warning",
             )
             return UpdateSelection(
                 latest_build,
@@ -2826,7 +2996,7 @@ class PaperScriptApp:
         if latest_build.build_id == current.build and self.args.force:
             self.logger.log(
                 f"The {update_basis} server family already has {current.version} build #{current.build}, "
-                "but --force was supplied, so PaperScript will re-check that build."
+                "but --force was supplied, so PaperScript will re-check that build.", tone="warning",
             )
             return UpdateSelection(
                 latest_build,
@@ -2834,7 +3004,8 @@ class PaperScriptApp:
             )
         self.logger.log(
             f"The {update_basis} server family already has {current.version} build #{current.build}. "
-            f"No newer {update_channel} build is available, so no download was performed."
+            f"No newer {update_channel} build is available, so no download was performed.",
+            tone="success",
         )
         self.logger.log("If you want to re-check this jar anyway, run one of these:")
         self.logger.log(f"  {self.command_prefix} --force update")
@@ -2912,7 +3083,7 @@ class PaperScriptApp:
         return matches
 
     def process_cwd(self, pid: int) -> str | None:
-        result = run_command(["lsof", "-a", "-d", "cwd", "-p", str(pid), "-Fn"])
+        result = run_command(["lsof", "-nP", "-a", "-d", "cwd", "-p", str(pid), "-Fn"])
         if result.returncode != 0:
             return None
         for line in result.stdout.splitlines():
@@ -2973,10 +3144,7 @@ class PaperScriptApp:
                 raise PaperScriptError(
                     f"Staging preflight could not determine free disk space for {self.server_dir}: {error}"
                 ) from error
-            reserve_bytes = max(
-                STAGING_FREE_SPACE_RESERVE_BYTES,
-                math.ceil(expected_size * 0.10),
-            )
+            reserve_bytes = staging_reserve(expected_size)
             required_free_bytes = expected_size + reserve_bytes
             if free_bytes < required_free_bytes:
                 raise PaperScriptError(
@@ -3555,266 +3723,538 @@ class PaperScriptApp:
             required_channel=channel,
         )
 
-    def next_launcher_candidates(self, selection: LauncherJarSelection) -> list[JarInfo]:
-        """Return all files tied for the highest numeric build in the last launcher family."""
-        candidates = self.managed_server_jars(selection.version)
+    def next_launcher_candidates(self, version: str) -> list[JarInfo]:
+        """Return all files tied for the highest numeric build in a launcher family."""
+        candidates = self.managed_server_jars(version)
         if not candidates:
             return []
         return [jar for jar in candidates if jar.build == candidates[0].build]
 
-    def run_status(self) -> None:
-        compact = self.effective_status_view() == "compact"
-        properties = parse_properties(self.server_dir / "server.properties")
-        current = self.find_current_jar()
+    def local_jars(self) -> LocalJars:
+        newest = self.find_current_jar()
         try:
-            launcher_selection = self.launcher_jar_selection()
-            launcher_marker_error = None
+            launcher = self.launcher_jar_selection()
         except PaperScriptError as error:
-            launcher_selection = None
-            launcher_marker_error = str(error)
+            return LocalJars(newest, None, str(error), [])
+        return LocalJars(newest, launcher, None, self.next_launcher_candidates(launcher.version))
 
-        if launcher_selection is not None and launcher_selection.build is not None:
-            last_launched = JarInfo(
-                launcher_selection.path,
-                launcher_selection.version,
-                launcher_selection.build,
-            )
-        else:
-            last_launched = None
+    def status_basis(self, jars: LocalJars) -> JarInfo | None:
+        if not jars.launcher:
+            return jars.newest
+        if jars.candidates:
+            # Tied filenames still have one build number for the release comparison.
+            return jars.candidates[0]
+        return self.jar_info_from_state(jars.launcher.path) or JarInfo(
+            jars.launcher.path, jars.launcher.version, -1,
+        )
 
-        candidates = self.next_launcher_candidates(launcher_selection) if launcher_selection else []
-        next_launcher = candidates[0] if candidates else None
-        if launcher_selection is None:
-            next_launcher_status = "unknown; launcher identity unavailable"
-        elif len(candidates) > 1:
-            next_launcher_status = "ambiguous: " + ", ".join(jar.path.name for jar in candidates)
-        elif next_launcher is not None:
-            if next_launcher.path == launcher_selection.path:
-                next_launcher_status = f"{next_launcher.path.name} (same as last selection)"
-            elif launcher_selection.build is None:
-                next_launcher_status = (
-                    f"{next_launcher.path.name} (numeric build supersedes legacy fallback)"
-                )
-            else:
-                next_launcher_status = f"{next_launcher.path.name} (newer than last selection)"
-        else:
-            next_launcher_status = f"{launcher_selection.path.name} (legacy fallback)"
-        status_current = current
-        if launcher_selection is not None:
-            marker_state = self.jar_info_from_state(launcher_selection.path)
-            status_current = (
-                next_launcher
-                if next_launcher is not None
-                else marker_state
-                if marker_state is not None
-                else JarInfo(
-                    launcher_selection.path,
-                    launcher_selection.version,
-                    launcher_selection.build if launcher_selection.build is not None else -1,
-                )
-            )
-        running = self.detect_running_server_processes()
-        self.log_api_activity("Contacting Paper API for current release data...")
-        stable_version, stable_build = self.latest_stable_version()
-        if self.check_latest_channel_only == "STABLE":
-            latest_version, latest_build = stable_version, stable_build
-        else:
-            latest_version, latest_build = self.latest_update_version()
-        latest_preview = self.latest_preview_version(stable_version)
-        update_channel = self.check_latest_channel_only.lower()
-        tmux_available = self.tmux_session_available()
-        backup_count = self.backup_file_count()
-        metadata_cache_count = self.metadata_cache_file_count()
-        update_relevant = status_current is None
+    def recorded_jar_path(self) -> Path | None:
+        """Validate staging state without allowing it to redirect local diagnostics."""
+        name = self.state.get("staged_jar") or self.state.get("current_jar")
+        if not name and not self.state:
+            return None
+        if (
+            not isinstance(name, str) or not name.lower().endswith(".jar")
+            or Path(name).name != name or "\\" in name or terminal_safe_text(name) != name
+        ):
+            raise PaperScriptError("state.json must identify a single local JAR basename.")
+        directory = self.state.get("server_dir")
+        if directory is not None and directory != str(self.server_dir):
+            raise PaperScriptError("state.json belongs to a different server directory.")
+        path = self.server_dir / name
+        if path.is_symlink() or not path.is_file():
+            raise PaperScriptError(f"Recorded JAR {name} is missing or is not a regular local file.")
+        version = self.state.get("staged_version") or self.state.get("current_version")
+        build = self.state.get("staged_build", self.state.get("current_build"))
+        match = CURRENT_JAR_PATTERN.fullmatch(name)
+        if version is not None and (
+            not isinstance(version, str) or not SAFE_VERSION_PATTERN.fullmatch(version)
+            or (match and match.group(1).casefold() != version.casefold())
+        ):
+            raise PaperScriptError(f"Recorded version does not match {name}.")
+        if build is not None and (
+            not re.fullmatch(r"[0-9]{1,18}", str(build))
+            or (match and int(match.group(2)) != int(build))
+        ):
+            raise PaperScriptError(f"Recorded build does not match {name}.")
+        return path
 
-        self.logger.kv("PaperScript version", f"{APP_RELEASE} ({APP_RELEASE_DATE})")
-        self.logger.kv("Server directory", str(self.server_dir))
+    def recorded_checksums(self) -> list[str]:
+        staged = self.state.get("staged_sha256")
+        if staged is None or staged == "":
+            staged = self.state.get("current_sha256")
+        checksums = []
+        for value in (staged, self.state.get("expected_sha256")):
+            if value is None or value == "":
+                continue
+            checksum = normalized_sha256(value)
+            if checksum is None:
+                raise PaperScriptError("state.json contains an invalid SHA-256.")
+            checksums.append(checksum)
+        return checksums
+
+    def local_jar_digest(self, path: Path, *, inspect: bool = False) -> str:
+        descriptor, identity = self.open_verify_target(path)
+        try:
+            digest = sha256_descriptor(descriptor)
+            if inspect:
+                inspect_jar_descriptor(descriptor, check_crc=False)
+            self.assert_verify_target_unchanged(path, descriptor, identity)
+            return digest
+        finally:
+            os.close(descriptor)
+
+    def show_local_status(self, jars: LocalJars, view: str) -> bool:
+        """Print local facts first and flag issues that should take priority over update advice."""
+        compact = view == "compact"
+        width = 16 if compact else 22
+        needs_attention = len(jars.candidates) > 1
+        server = str(self.server_dir)
+        if self.server_name:
+            server = f"{self.server_name} ({server})"
         if not compact:
+            self.logger.log(f"{APP_NAME} {APP_RELEASE} ({APP_RELEASE_DATE})")
+        self.logger.kv("Server", server, width=width)
+        running = self.detect_running_server_processes()
+        process = "not detected"
+        if running:
+            process = "detected (PID " + ", ".join(str(pid) for pid, _ in running) + ")"
+        elif not (self.auto_detect_server_by_port or self.fallback_process_detection):
+            process = "detection disabled"
+        self.logger.kv("Process", process, width=width, tone="success" if running else "muted")
+        self.logger.kv("Update channel", self.check_latest_channel_only, width=width)
+
+        launcher = jars.launcher
+        last = launcher.path.name if launcher else "unknown (no valid launcher marker)"
+        if launcher and not launcher.is_numeric_build:
+            last += " (legacy name)"
+        self.logger.kv("Last launched", last, width=width, tone="value" if launcher else "warning")
+        configured = self.launcher_settings().version
+        if launcher and configured and configured.casefold() != launcher.version.casefold():
+            self.logger.kv("Next launch", f"check launcher (now {configured}, marker {launcher.version})", width=width, tone="warning")
+            needs_attention = True
+        elif not launcher and configured and jars.newest and jars.newest.version.casefold() != configured.casefold():
+            self.logger.kv("Next launch", f"unknown (no marker, launcher targets {configured})", width=width, tone="warning")
+            needs_attention = True
+        elif jars.next_jar:
+            note = "pending next manual start" if jars.pending else "same as last launch"
+            self.logger.kv("Next launch", f"{jars.next_jar.path.name} ({note})", width=width,
+                           tone="hint" if jars.pending else "value")
+        elif jars.candidates:
+            names = ", ".join(jar.path.name for jar in jars.candidates)
+            self.logger.kv("Predicted next selection", f"ambiguous ({names})", tone="error")
+        elif launcher:
+            self.logger.kv("Next launch", f"{launcher.path.name} (legacy fallback)", width=width, tone="warning")
+        else:
+            self.logger.kv("Next launch", "unknown until the launcher records a selection", width=width, tone="warning")
+            needs_attention = self.last_launched_jar_marker_path.exists()
+
+        newest = jars.newest
+        if not launcher or (newest and newest.version != launcher.version):
+            self.logger.kv("Newest local JAR", newest.path.name if newest else "none", width=width)
+        recorded = digest = None
+        if not compact:
+            try:
+                recorded = self.recorded_jar_path()
+                checksums = self.recorded_checksums()
+                if recorded and checksums:
+                    digest = self.local_jar_digest(recorded)
+                    matches = all(digest == checksum for checksum in checksums)
+                    needs_attention |= not matches
+                    result = "match" if matches else "MISMATCH"
+                    self.logger.kv("Recorded SHA-256", f"{result} ({recorded.name})", width=width,
+                                   tone="success" if matches else "error")
+                elif newest or launcher:
+                    self.logger.kv("Recorded SHA-256", "no recorded checksum", width=width, tone="warning")
+            except (PaperScriptError, OSError) as error:
+                self.logger.kv("Recorded SHA-256", f"cannot check ({error})", width=width, tone="error")
+                needs_attention = True
+        if view == "full":
+            properties = parse_properties(self.server_dir / "server.properties")
+            self.logger.log("Server details")
+            self.logger.kv("Server directory", str(self.server_dir))
             self.logger.kv("Runtime directory", str(self.runtime_dir))
-            self.logger.kv("Server label", str(self.server_name or "none"))
-            self.logger.kv("tmux session", self.tmux_session)
-            self.logger.kv("tmux session available", format_bool(tmux_available))
-            self.logger.kv("Lifecycle control", "manual/external; PaperScript never stops or starts the server")
             self.logger.kv("Server properties found", format_bool((self.server_dir / "server.properties").exists()))
             self.logger.kv("Configured server port", properties.get("server-port", "25565"))
-            self.logger.kv("Running server detected", format_bool(bool(running)))
-            if running:
-                for pid, command in running:
-                    self.logger.kv(f"  PID {pid}", command)
+            self.logger.kv("tmux session", self.tmux_session)
+            tmux_available = self.tmux_session_available()
+            self.logger.kv("tmux session available", format_bool(tmux_available),
+                           tone="success" if tmux_available else "warning")
+            self.logger.kv("Lifecycle control", "manual, managed outside PaperScript")
+            if jars.marker_error:
+                self.logger.kv("Launcher marker", jars.marker_error, tone="warning")
+            if newest:
+                details = f"{newest.path.name} (version {newest.version}, build #{newest.build}"
+                channel = self.state.get("staged_channel") or self.state.get("current_channel")
+                if recorded == newest.path and channel:
+                    details += f", channel {str(channel).upper()}"
+                self.logger.kv("Newest managed jar", details + ")")
+                self.logger.kv("Newest managed jar path", str(newest.path))
+                if newest.path != recorded or not digest:
+                    digest = self.local_jar_digest(newest.path)
+                self.logger.kv("Newest managed SHA-256", digest)
+                expected = self.state.get("expected_sha256")
+                if recorded == newest.path and expected:
+                    self.logger.kv("Expected SHA-256", str(expected))
+                    matches = digest == normalized_sha256(expected)
+                    self.logger.kv("Newest managed SHA matches expected", format_bool(matches),
+                                   tone="success" if matches else "error")
+
+        return needs_attention
+
+    def status_releases(self, current: JarInfo | None, *, compact: bool) -> StatusReleases:
+        """Resolve the whole comparison once, before printing any release verdict."""
+        channel = self.check_latest_channel_only
+        if compact and current:
+            family = self.api.get_latest_build(current.version, channel)
+            return StatusReleases(None, None, family, None, {})
+        by_version = {}
+        stable = latest = preview = None
+        for item in self.api.get_project_versions():
+            version = item["id"]
+            if version in by_version:
+                continue
+            channels = self.latest_builds_by_channel(version)
+            by_version[version] = channels
+            stable = stable or channels.get("STABLE")
+            latest = latest or channels.get(channel)
+            if not stable and not preview:
+                preview = channels.get("BETA") or channels.get("ALPHA")
+            if stable and latest:
+                break
+        if not stable:
+            raise PaperScriptError("No stable release could be identified.")
+        family = None
         if current:
-            state_jar = self.state.get("staged_jar") or self.state.get("current_jar")
-            state_channel = (
-                self.state.get("staged_channel") or self.state.get("current_channel")
-            ) if state_jar == current.path.name else None
-            current_details = f"{current.path.name} (version {current.version}, build #{current.build}"
-            if state_channel:
-                current_details += f", channel {str(state_channel).upper()}"
-            current_details += ")"
-            self.logger.kv(
-                "Newest managed jar",
-                current_details,
-            )
-            current_sha = sha256_file(current.path)
-            if not compact:
-                self.logger.kv("Newest managed jar path", str(current.path))
-                self.logger.kv("Newest managed SHA-256", current_sha)
-            expected_sha = self.state.get("expected_sha256")
-            if expected_sha and state_jar == current.path.name and not compact:
-                self.logger.kv("Expected SHA-256", str(expected_sha))
-                self.logger.kv(
-                    "Newest managed SHA matches expected",
-                    format_bool(current_sha.lower() == str(expected_sha).lower()),
-                )
-        else:
-            self.logger.kv("Newest managed jar", "none")
-        if launcher_selection is None:
-            launcher_status = "unknown. Start the server with the bundled 1MB-minecraft.sh to record it"
-            if launcher_marker_error and not compact:
-                launcher_status += f" ({launcher_marker_error})"
-        elif launcher_selection.build is None:
-            launcher_status = (
-                f"{launcher_selection.path.name} (legacy name; numeric-build retention is deferred)"
-            )
-        else:
-            launcher_status = launcher_selection.path.name
-        self.logger.kv("Last launcher-selected jar", launcher_status)
-        self.logger.kv(
-            "Predicted next selection (last marker family)",
-            next_launcher_status,
-        )
+            if current.version not in by_version:
+                by_version[current.version] = self.latest_builds_by_channel(current.version)
+            family = by_version[current.version].get(channel)
+        return StatusReleases(stable, latest, family, preview, by_version[stable.version])
 
-        self.logger.kv("Update channel", self.check_latest_channel_only)
-        if self.check_latest_channel_only != "STABLE":
-            self.logger.kv(
-                "Latest stable release",
-                f"{stable_version} build #{stable_build.build_id}",
-            )
-        self.logger.kv(
-            f"Latest {self.check_latest_channel_only.lower()} release",
-            f"{latest_version} build #{latest_build.build_id}",
-        )
-        family_latest_build = latest_build
-        if status_current is not None and status_current.version.casefold() != latest_version.casefold():
-            family_latest_build = self.api.get_latest_build(
-                status_current.version,
-                channel=self.check_latest_channel_only,
-            )
-
-        if status_current is None:
-            self.logger.kv(
-                "Update status",
-                "no managed jar detected, so PaperScript would offer the latest release.",
-            )
-            update_relevant = True
-        elif family_latest_build is None:
-            self.logger.kv(
-                "Update status",
-                f"no {self.check_latest_channel_only.lower()} build was found for launcher family {status_current.version}.",
-            )
-        else:
-            if status_current.build < 0:
-                self.logger.kv(
-                    "Update status",
-                    f"launcher family {status_current.version} uses a legacy jar with an unknown build; "
-                    f"update can stage {update_channel} build #{family_latest_build.build_id}.",
-                )
-                update_relevant = True
-            elif family_latest_build.build_id > status_current.build:
-                self.logger.kv(
-                    "Update status",
-                    f"newer {update_channel} build available for launcher family {status_current.version} "
-                    f"({status_current.build} -> {family_latest_build.build_id}).",
-                )
-                update_relevant = True
-            elif family_latest_build.build_id == status_current.build:
-                self.logger.kv("Update status", f"latest {update_channel} build for the launcher family is already staged.")
+    def show_status_releases(self, jars: LocalJars, view: str, needs_attention: bool) -> None:
+        current = self.status_basis(jars)
+        channel = self.check_latest_channel_only
+        label = channel.lower()
+        compact = view == "compact"
+        width = 16 if compact else 22
+        releases = self.status_releases(current, compact=compact)
+        stable, latest, family = releases.stable, releases.latest, releases.family
+        stable_version = stable.version if stable else None
+        preview = releases.preview
+        age = self.api.oldest_cache_age
+        if age is not None:
+            source = "live + cache" if self.api.used_live_metadata else "cache"
+            self.logger.kv("Release data", f"{source} (oldest entry {format_age(age)} old)", width=width)
+        elif not compact:
+            self.logger.kv("Release data", "live PaperMC", width=width, tone="success")
+        if not compact and stable:
+            self.logger.kv("Latest stable release", f"{stable_version} build #{stable.build_id}", width=width)
+            if channel != "STABLE":
+                detail = f"{latest.version} build #{latest.build_id}" if latest else "none found"
+                self.logger.kv(f"Latest {label} release", detail, width=width)
+            if preview:
+                detail = f"{preview.version} build #{preview.build_id} ({preview.channel})"
             else:
-                self.logger.kv(
-                    "Update status",
-                    f"newest managed build for the launcher family is newer than the latest {update_channel} build this script found.",
-                )
+                detail = f"none newer than stable ({stable_version} build #{stable.build_id})"
+            self.logger.kv("Latest preview release", detail, width=width)
+        available = current is None or (family is not None and family.build_id > current.build)
+        tone = "warning"
+        if needs_attention:
+            status = "check the local JARs and launcher before updating or starting."
+        elif not latest and not current:
+            status = f"no {label} builds found. Check the update channel."
+        elif not current:
+            status = f"no managed jar detected. The latest {label} build is {latest.version} #{latest.build_id}."
+        elif not family:
+            status = f"no {label} build was found for {current.version}."
+        elif available:
+            previous = f"#{current.build}" if current.build >= 0 else "legacy jar"
+            status = f"newer {label} build available for {current.version} ({previous} -> #{family.build_id})."
+            if not self.allow_same_version_build_upgrade:
+                status += " Same-version upgrades are disabled in config."
+        elif family.build_id == current.build:
+            status = f"latest {label} build for the launcher family is already staged."
+            tone = "success"
+        else:
+            status = f"local {current.version} #{current.build} is newer than {label} #{family.build_id}."
+        self.logger.kv("Update status", status, width=width, tone=tone)
 
-        if status_current is not None and compare_versions(latest_version, status_current.version) > 0:
+        newer_family = current is not None and latest is not None and compare_versions(latest.version, current.version) > 0
+        if newer_family and not compact:
             self.logger.kv(
                 "Newer Minecraft family",
-                f"{latest_version} build #{latest_build.build_id}; update remains on {status_current.version}.",
+                f"{latest.version} build #{latest.build_id}. Update stays on {current.version}.",
+                width=width,
             )
-            self.log_command_hint(
-                f"After reviewing launcher/plugin compatibility, stage it explicitly with "
-                f"{self.command_prefix} download --version {shlex.quote(latest_version)} --channel {self.check_latest_channel_only}."
-            )
-            update_relevant = True
-        if self.should_show_command_hints():
-            self.logger.kv("Preview update", f"{self.command_prefix} update --dry-run")
-            if len(candidates) == 1:
-                self.logger.kv("Verify next selection", f"{self.command_prefix} verify --next")
-            if not compact:
-                self.logger.kv("Inspect stable release", f"{self.command_prefix} stable")
-                self.logger.kv(f"Stage latest {update_channel} build", f"{self.command_prefix} update")
-                self.logger.kv("Force re-check", f"{self.command_prefix} --force update")
-        self.log_release_page(update_relevant)
+        if view == "full" and self.status_show_all_channels:
+            channels = releases.stable_channels
+            self.logger.log(f"Channels for {stable_version}")
+            for name in ("STABLE", "BETA", "ALPHA", "RECOMMENDED"):
+                if name in channels:
+                    build = channels[name]
+                    self.logger.kv(f"  {name}", f"build #{build.build_id}, {format_bytes(build.size)}")
 
-        if self.status_show_all_channels and not compact:
-            self.logger.log(f"Latest channels for stable version {stable_version}:")
-            channels = self.latest_builds_by_channel(stable_version)
-            for channel in ["STABLE", "BETA", "ALPHA", "RECOMMENDED"]:
-                build = channels.get(channel)
-                if build:
-                    self.logger.kv(
-                        f"  {channel}",
-                        f"build #{build.build_id}, {format_bytes(build.size)}",
-                        width=14,
-                    )
-        if latest_preview is None:
+        if self.should_show_command_hints():
+            if needs_attention:
+                self.logger.kv("Next step", f"{self.command_prefix} doctor", width=width, tone="hint")
+            elif self.detailed_hints(view):
+                self.logger.kv("Preview update", f"{self.command_prefix} update --dry-run", tone="hint")
+                if jars.next_jar:
+                    self.logger.kv("Verify next selection", f"{self.command_prefix} verify --next", tone="hint")
+                self.logger.kv("Inspect stable release", f"{self.command_prefix} stable", tone="hint")
+                self.logger.kv(f"Stage latest {label} build", f"{self.command_prefix} update", tone="hint")
+                self.logger.kv("Force re-check", f"{self.command_prefix} --force update", tone="hint")
+                if newer_family:
+                    self.logger.kv("After compatibility checks", f"{self.command_prefix} download --version {shlex.quote(latest.version)} --channel {channel}", tone="hint")
+                if preview:
+                    self.logger.kv("Inspect preview", f"{self.command_prefix} experimental", tone="hint")
+                    self.logger.kv("Stage preview", f"{self.command_prefix} experimental --download", tone="hint")
+                else:
+                    self.logger.kv("Inspect channels", f"{self.command_prefix} inspect {shlex.quote(stable_version)}", tone="hint")
+            else:
+                command = "update --dry-run"
+                if current and not family:
+                    command = f"inspect {shlex.quote(current.version)}"
+                elif not current and not latest:
+                    command = "list-versions --channels"
+                elif jars.next_jar and not available:
+                    command = "verify --next"
+                self.logger.kv("Next step", f"{self.command_prefix} {command}", width=width, tone="hint")
+        self.log_release_page(view == "full" and (available or newer_family))
+
+    def detailed_hints(self, view: str) -> bool:
+        return view == "full" or (view == "summary" and self.command_hint_mode == "always")
+
+    def show_status_storage(self, jars: LocalJars, view: str, *, hints: bool) -> None:
+        backup_count = self.backup_file_count()
+        cache_count = self.metadata_cache_file_count()
+        if view == "full":
+            self.logger.log("Storage")
             self.logger.kv(
-                "Latest preview release",
-                f"none newer than stable ({stable_version} build #{stable_build.build_id})",
+                "Server-root jar retention",
+                f"keep {self.keep_server_jars} plus any in-flight rollback. "
+                f"Automatic cleanup: {format_bool(self.reconcile_server_jars_after_stage)}",
             )
-            self.log_command_hint(
-                f"Use {self.command_prefix} inspect {shlex.quote(stable_version)} to browse older beta or alpha channels for the current stable line."
-            )
+            if jars.launcher and jars.launcher.is_numeric_build:
+                version = jars.launcher.version
+                self.logger.kv(f"Jar archive ({version})", f"{self.managed_jar_archive_count(version)}/{self.keep_archived_jars} file(s)")
+            self.logger.kv("Legacy backups found", f"{backup_count} file(s)")
+            self.logger.kv("Metadata cache", f"{'enabled' if self.metadata_cache_enabled else 'disabled'}, TTL {self.metadata_cache_ttl_seconds}s, {cache_count} file(s)")
+        if hints and self.should_show_command_hints():
+            if backup_count:
+                keep = f" --keep {self.keep_backups}" if backup_count > self.keep_backups else ""
+                self.logger.kv("Preview backup cleanup", f"{self.command_prefix} cleanup --backups{keep} --dry-run", tone="hint")
+            if cache_count:
+                self.logger.kv("Clear metadata cache", f"{self.command_prefix} cleanup --metadata-cache", tone="hint")
+
+    def show_offline_status(self, jars: LocalJars, needs_attention: bool, failure: PaperScriptError | None = None) -> None:
+        width = 16 if self.effective_status_view() == "compact" else 22
+        message = "offline (no PaperMC requests)" if failure is None else f"PaperMC unavailable ({failure})"
+        self.logger.kv("Release data", message, width=width, tone="warning" if failure else "muted")
+        current = self.status_basis(jars)
+        channel = self.check_latest_channel_only
+        history = self.api.last_known_build(current.version, channel) if current else None
+        if history:
+            build, age = history
+            stale = age > self.metadata_cache_ttl_seconds
+            source = "stale cache" if stale else "cache"
+            self.logger.kv(f"Last known {channel}", f"{build.version} build #{build.build_id} ({source}, {format_age(age)} old)",
+                           width=width, tone="warning" if stale else "value")
+        self.logger.kv("Update status", "unknown until an online check succeeds", width=width, tone="warning")
+        if needs_attention and self.should_show_command_hints():
+            self.logger.kv("Next step", f"{self.command_prefix} doctor --offline", width=width, tone="hint")
+
+    def run_status(self) -> None:
+        view = self.effective_status_view()
+        jars = self.local_jars()
+        needs_attention = self.show_local_status(jars, view)
+        failure = None
+        if not self.args.offline:
+            try:
+                self.show_status_releases(jars, view, needs_attention)
+            except PaperScriptError as error:
+                failure = error
+        offline = self.args.offline or failure is not None
+        if offline:
+            self.show_offline_status(jars, needs_attention, failure)
+        hints = not offline and not needs_attention
+        if view == "full" or (hints and self.detailed_hints(view)):
+            self.show_status_storage(jars, view, hints=hints)
+
+    def launcher_settings(self) -> LauncherSettings:
+        """Recognize simple literal assignments only. Never source the server's shell script."""
+        path = self.server_dir / "1MB-minecraft.sh"
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 1024 * 1024:
+            return LauncherSettings()
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return LauncherSettings()
+        version = re.search(r"""^_minecraftVersion=(["']?)([A-Za-z0-9][A-Za-z0-9._-]*)\1[ \t]*(?:#.*)?$""", text, re.M)
+        minimum = re.search(r"""^_minJavaVersion=(["']?)([1-9][0-9]{0,2})\1[ \t]*(?:#.*)?$""", text, re.M)
+        java = re.search(r"^_javaBin=(.*)$", text, re.M)
+        return LauncherSettings(
+            version.group(2) if version else None,
+            int(minimum.group(2)) if minimum else None,
+            bool(java and java.group(1).strip() not in ("", '""', "''")),
+        )
+
+    def diagnose_jars(self, report: DoctorReport, jars: LocalJars, settings: LauncherSettings) -> None:
+        recorded = None
+        checksums = []
+        if self.state_error:
+            report.add("FAIL", "State", f"{self.state_error} Repair state.json before staging.")
         else:
-            latest_preview_version, latest_preview_build = latest_preview
-            self.logger.kv(
-                "Latest preview release",
-                f"{latest_preview_version} build #{latest_preview_build.build_id} ({latest_preview_build.channel})",
-            )
-            if self.should_show_command_hints():
-                self.logger.kv("Inspect preview", f"{self.command_prefix} experimental")
-                self.logger.kv("Stage preview", f"{self.command_prefix} experimental --download")
-        self.logger.kv(
-            "Server-root jar retention",
-            f"steady-state limit {self.keep_server_jars} for last-launched/newest roles; "
-            "one in-flight launcher rollback may be added; reconcile after stage "
-            f"{format_bool(self.reconcile_server_jars_after_stage)}",
+            try:
+                recorded = self.recorded_jar_path()
+                checksums = self.recorded_checksums()
+            except PaperScriptError as error:
+                report.add("FAIL", "State", f"{error} Review state.json and the files in this server.")
+            else:
+                if recorded:
+                    report.add("PASS", "State", f"recorded {recorded.name}")
+                else:
+                    report.add("WARN", "State", "No recorded JAR yet. Staging a build will record it.")
+
+        launcher = jars.launcher
+        if not settings.version:
+            report.add("WARN", "Launcher", "No readable literal _minecraftVersion in 1MB-minecraft.sh. Check your launcher manually.")
+        elif launcher and settings.version.casefold() != launcher.version.casefold():
+            report.add("WARN", "Launcher", f"Configured for {settings.version}, last launched {launcher.version}. "
+                       "Check _minecraftVersion before relying on the marker or verify --next.")
+        else:
+            report.add("PASS", "Launcher", f"1MB-minecraft.sh targets {settings.version}")
+
+        targets: dict[Path, str] = {}
+        if launcher:
+            targets[launcher.path] = "Last launched JAR"
+            if not launcher.is_numeric_build:
+                report.add("WARN", "Marker", "Legacy filename. Stage a numbered build for verify --next.")
+        else:
+            level = "FAIL" if self.last_launched_jar_marker_path.exists() else "WARN"
+            report.add(level, "Marker", jars.marker_error or "Check the last launcher selection.")
+        changed_family = settings.version and (not launcher or settings.version.casefold() != launcher.version.casefold())
+        if len(jars.candidates) > 1:
+            names = ", ".join(jar.path.name for jar in jars.candidates)
+            report.add("FAIL", "Next launch", f"Ambiguous highest build ({names}). Keep one verified copy before starting.")
+        elif jars.next_jar and jars.pending:
+            targets[jars.next_jar.path] = "Marker family JAR" if changed_family else "Next launch JAR"
+        elif not launcher and jars.newest:
+            targets[jars.newest.path] = "Newest local JAR"
+        if changed_family:
+            candidates = self.next_launcher_candidates(settings.version)
+            if len(candidates) > 1:
+                report.add("FAIL", "Configured JAR", f"Multiple files tie for {settings.version} build "
+                           f"#{candidates[0].build}. Keep one verified copy before starting.")
+            elif candidates:
+                targets[candidates[0].path] = "Configured JAR"
+            elif jars.newest:
+                report.add("WARN", "Configured JAR", f"No numeric build for {settings.version}. Check the legacy "
+                           f"filename or preview {self.command_prefix} download --version {settings.version} --dry-run.")
+        if recorded:
+            targets.setdefault(recorded, "Staged JAR")
+        if not targets:
+            report.add("WARN", "JAR", f"No Paper JAR detected. Preview staging with {self.command_prefix} update --dry-run.")
+        for path, role in targets.items():
+            try:
+                digest = self.local_jar_digest(path, inspect=True)
+                detail = f"{path.name} has an executable JAR entry point"
+                if path == recorded and checksums:
+                    if any(digest != checksum for checksum in checksums):
+                        raise PaperScriptError("SHA-256 mismatch with state.json.")
+                    detail += ", recorded SHA-256 matches"
+                report.add("PASS", role, detail)
+                if path == recorded and not checksums:
+                    report.add("WARN", "SHA-256", f"No checksum recorded for {path.name}. Check the exact build online.")
+            except (PaperScriptError, OSError) as error:
+                report.add("FAIL", role, f"{path.name}: {error} Verify or replace this JAR before starting.")
+
+    def diagnose_java(self, report: DoctorReport, settings: LauncherSettings, paper_minimum: int | None) -> None:
+        result = run_command(["java", "-version"])
+        match = re.search(r'(?im)^(?:java|openjdk) version "?(?:1\.)?([0-9]{1,3})\b', result.stderr + "\n" + result.stdout)
+        minimum = max(settings.minimum_java or 0, paper_minimum or 0)
+        if result.returncode or not match:
+            report.add("FAIL", "Java", "Cannot read java -version. Install Java and check PATH.")
+        else:
+            major = int(match.group(1))
+            if major < minimum:
+                report.add("FAIL", "Java", f"Found Java {major} on PATH. Select Java {minimum} or newer before launching.")
+            elif minimum:
+                report.add("PASS", "Java", f"Java {major} on PATH meets the detected minimum of {minimum}.")
+            else:
+                report.add("WARN", "Java", f"Java {major} on PATH. Check the required version for your Paper build.")
+        if settings.custom_java:
+            report.add("WARN", "Java override", "Check the launcher's custom _javaBin separately. Only PATH was probed.")
+
+    def diagnose_storage(self, report: DoctorReport, size: int) -> None:
+        directories = (
+            self.server_dir, self.runtime_dir, self.backups_dir, self.downloads_dir, self.metadata_cache_dir,
+            self.log_path.parent, self.jar_archive_dir, self.server_lock_path.parent,
         )
-        if last_launched:
-            self.logger.kv(
-                f"Jar archive ({last_launched.version})",
-                f"{self.managed_jar_archive_count(last_launched.version)}/{self.keep_archived_jars} file(s)",
-            )
-        self.logger.kv("Legacy backups found", f"{backup_count} file(s)")
-        self.logger.kv(
-            "Metadata cache",
-            f"{'enabled' if self.metadata_cache_enabled else 'disabled'}, "
-            f"ttl {self.metadata_cache_ttl_seconds}s, files {metadata_cache_count}",
-        )
-        if backup_count > 0:
-            if self.keep_backups >= 0 and backup_count > self.keep_backups:
-                self.log_command_hint(
-                    f"Run {self.command_prefix} cleanup --backups --keep {self.keep_backups} to trim older legacy backups, "
-                    f"or {self.command_prefix} cleanup --backups to delete those legacy items.",
-                    important=True,
-                )
-            elif not compact:
-                self.log_command_hint(
-                    f"Run {self.command_prefix} cleanup --backups to delete legacy backup items while preserving the managed JAR archive."
-                )
-        if metadata_cache_count > 0 and not compact:
-            self.log_command_hint(
-                f"Run {self.command_prefix} cleanup --metadata-cache to clear cached Paper API metadata, "
-                f"or {self.command_prefix} --no-metadata-cache status to bypass it for one run."
-            )
+        blocked = [str(path) for path in dict.fromkeys(directories)
+                   if path.exists() and (not path.is_dir() or not os.access(path, os.R_OK | os.W_OK | os.X_OK))]
+        for path in (self.log_path, self.server_lock_path):
+            if path.exists() and (not path.is_file() or not os.access(path, os.W_OK)):
+                blocked.append(str(path))
+        if blocked:
+            report.add("FAIL", "Permissions", "Check ownership and write access for " + ", ".join(blocked))
+        else:
+            report.add("PASS", "Permissions", "Server and existing runtime paths are accessible (no write probe).")
+        try:
+            free = shutil.disk_usage(self.server_dir).free
+        except OSError as error:
+            report.add("FAIL", "Disk space", f"Cannot inspect free space. Check the server volume. {error}")
+            return
+        required = size + staging_reserve(size)
+        basis = "estimated staging space including reserve" if size else "minimum reserve only, JAR size unknown"
+        detail = f"{format_bytes(free)} free, {format_bytes(required)} {basis}."
+        if free < required:
+            report.add("FAIL", "Disk space", f"{detail} Free up space before staging.")
+        else:
+            report.add("PASS", "Disk space", detail)
+
+    def run_doctor(self) -> int:
+        report = DoctorReport(self.logger)
+        self.logger.log(f"{APP_NAME} {APP_RELEASE} doctor (read-only) | {self.server_dir}")
+        report.add("PASS" if sys.version_info >= (3, 9) else "FAIL", "Python", f"{sys.version.split()[0]} (requires 3.9+)")
+        if self.config_error:
+            report.add("FAIL", "Config", f"{self.config_error} Fix config.json. Checking other items with defaults.")
+        elif not self.config_path.exists():
+            report.add("WARN", "Config", f"Using defaults. Preview setup with {self.command_prefix} init --dry-run.")
+        else:
+            report.add("PASS", "Config", f"config.json is valid, update channel {self.check_latest_channel_only}")
+        jars = self.local_jars()
+        settings = self.launcher_settings()
+        self.diagnose_jars(report, jars, settings)
+        current = self.status_basis(jars)
+        version = settings.version or (current.version if current else None)
+        minimum = 25 if version and re.match(r"^26\.[1-9]", version) else None
+        size = current.path.stat().st_size if current else 0
+        if self.args.offline:
+            report.add("SKIP", "PaperMC", "Offline mode. Run doctor online to check API access.")
+        else:
+            try:
+                versions = self.api.get_project_versions(use_cache=False)
+                metadata = next((item for item in versions if item["id"] == version), {})
+                api_minimum = metadata.get("minimumJavaVersion")
+                if type(api_minimum) is int and api_minimum > 0:
+                    minimum = api_minimum
+                if version:
+                    build = self.api.get_latest_build(version, self.check_latest_channel_only, use_cache=False)
+                    if build:
+                        size = require_artifact_metadata(build)
+                    else:
+                        report.add("WARN", "Channel", f"No {self.check_latest_channel_only} build for {version}. Check the update channel.")
+                report.add("PASS", "PaperMC", "Live Downloads Service metadata is accessible.")
+            except PaperScriptError as error:
+                report.add("FAIL", "PaperMC", f"{error} Check connectivity and retry, or use doctor --offline for local checks.")
+        self.diagnose_java(report, settings, minimum)
+        self.diagnose_storage(report, size)
+        if self.tmux_session_available():
+            report.add("PASS", "tmux", f"Found session {self.tmux_session!r}.")
+        else:
+            report.add("WARN", "tmux", f"Session {self.tmux_session!r} unavailable. Check --tmux-session if you use tmux.")
+        return report.finish()
 
     def run_stable(self, download: bool = False) -> None:
         self.log_api_activity("Contacting Paper API for the latest stable release...")
@@ -3878,6 +4318,7 @@ class PaperScriptApp:
         flags = os.O_RDONLY
         flags |= getattr(os, "O_NOFOLLOW", 0)
         flags |= getattr(os, "O_CLOEXEC", 0)
+        flags |= getattr(os, "O_NONBLOCK", 0)
         try:
             descriptor = os.open(path, flags)
         except OSError as error:
@@ -3945,7 +4386,7 @@ class PaperScriptApp:
             self._run_verify_locked(next_launch=next_launch)
 
     def verify_next_target(self, launcher: LauncherJarSelection) -> JarInfo:
-        candidates = self.next_launcher_candidates(launcher)
+        candidates = self.next_launcher_candidates(launcher.version)
         if not candidates:
             raise PaperScriptError(
                 f"No numeric Paper jar was found for launcher family {launcher.version}. "
@@ -4020,7 +4461,8 @@ class PaperScriptApp:
                         )
                     self.logger.log(f"{value_label}: {recorded_sha}")
                     state_matches = secrets.compare_digest(current_sha, recorded_sha)
-                    self.logger.log(f"{match_label}: {format_bool(state_matches)}")
+                    self.logger.log(f"{match_label}: {format_bool(state_matches)}",
+                                    tone="success" if state_matches else "error")
                     if not state_matches:
                         raise PaperScriptError(
                             f"Verification failed: {current.path.name} does not match the recorded "
@@ -4060,7 +4502,8 @@ class PaperScriptApp:
             self.logger.log(f"API expected SHA-256: {api_sha}")
             api_matches = secrets.compare_digest(current_sha, api_sha)
             self.logger.log(
-                f"{digest_label} matches API expected SHA: {format_bool(api_matches)}"
+                f"{digest_label} matches API expected SHA: {format_bool(api_matches)}",
+                tone="success" if api_matches else "error",
             )
             if not api_matches:
                 raise PaperScriptError(
@@ -4409,13 +4852,14 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--server-dir", help="Target server directory. Defaults to the current directory.")
+    parser.add_argument("--offline", action="store_true", help="Run status or doctor without contacting PaperMC or writing runtime files.")
     parser.add_argument(
         "--user-agent",
         help="Custom User-Agent header; overrides PAPERSCRIPT_USER_AGENT and the user_agent config value.",
     )
     parser.add_argument(
         "--tmux-session",
-        help="tmux session name to show in read-only status. Overrides PAPERSCRIPT_TMUX_SESSION, then config, then mcserver.",
+        help="Exact tmux session for status --full and doctor. Overrides PAPERSCRIPT_TMUX_SESSION, then config, then mcserver.",
     )
     parser.add_argument(
         "--contact",
@@ -4440,14 +4884,20 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Preview JAR actions, including archive moves and deletions. Only init --dry-run guarantees no runtime writes.",
+        help="Preview JAR actions, including archive moves and deletions. With init, preview all runtime writes.",
     )
     parser.add_argument(
         "--quiet",
         action="store_true",
-        help="Suppress normal console output; logs still go to logs.log.",
+        help="Suppress normal console output. Read-only commands never log to disk.",
     )
-    parser.add_argument(
+    colors = parser.add_mutually_exclusive_group()
+    colors.add_argument(
+        "--color",
+        action="store_true",
+        help="Enable terminal colors for this run, overriding NO_COLOR and the no_color setting.",
+    )
+    colors.add_argument(
         "--no-color",
         action="store_true",
         help="Disable ANSI colors in terminal output.",
@@ -4474,18 +4924,22 @@ def build_parser() -> argparse.ArgumentParser:
         "status",
         help="Show launcher, staged-JAR, retention, and release state.",
     )
-    status_parser.add_argument(
-        "--compact",
-        dest="status_compact",
-        action="store_true",
-        help="Show a shorter status view.",
+    status_parser.add_argument("--offline", action="store_true", default=argparse.SUPPRESS,
+                               help="Use local files only. Do not write to the server directory.")
+    views = status_parser.add_mutually_exclusive_group()
+    views.add_argument("--summary", dest="status_view", action="store_const", const="summary",
+                       help="Show the launch plan, release information and recommended action.")
+    views.add_argument("--compact", dest="status_view", action="store_const", const="compact",
+                       help="Show only the essential server, launch and update details.")
+    views.add_argument("--full", dest="status_view", action="store_const", const="full",
+                       help="Include paths, checksums, process, cache and retention details.")
+    doctor_parser = subparsers.add_parser(
+        "doctor",
+        help="Check server setup, Java, JARs and PaperMC access without changing files.",
+        description="Read-only diagnostics. Returns 1 for failed checks, 0 for passes, warnings and skips.",
     )
-    status_parser.add_argument(
-        "--full",
-        dest="status_full",
-        action="store_true",
-        help="Force the full status view even if config defaults to compact.",
-    )
+    doctor_parser.add_argument("--offline", action="store_true", default=argparse.SUPPRESS,
+                               help="Skip the live PaperMC check and run only local diagnostics.")
     verify_parser = subparsers.add_parser(
         "verify",
         help=(
@@ -4647,13 +5101,18 @@ def main() -> int:
 
     if args.command is None:
         args.command = "update"
+    if args.offline and args.command not in {"status", "doctor"}:
+        parser.error("--offline is only available with status and doctor.")
 
+    app = None
     try:
         app = PaperScriptApp(args)
         if args.command == "update":
             app.run_update()
         elif args.command == "status":
             app.run_status()
+        elif args.command == "doctor":
+            return app.run_doctor()
         elif args.command == "verify":
             app.run_verify(next_launch=args.verify_next)
         elif args.command == "stable":
@@ -4684,12 +5143,16 @@ def main() -> int:
     except KeyboardInterrupt:
         print("\nCancelled.")
         return 130
-    except PaperScriptError as error:
+    except (PaperScriptError, OSError) as error:
+        prefix = "[FAIL] Setup" if args.command == "doctor" else "Error"
+        no_color = app.no_color if app else args.no_color
+        force_color = app.force_color if app else args.color
+        theme = app.logger.theme if app else resolve_color_theme("default", force=args.color)
         print(
             color_text(
-                terminal_safe_text(f"Error: {error}"),
-                ANSI_RED,
-                supports_color(sys.stderr, no_color=bool(getattr(args, "no_color", False))),
+                terminal_safe_text(f"{prefix}: {error}"),
+                theme["error"],
+                supports_color(sys.stderr, no_color=no_color, force=force_color),
                 bold=True,
             ),
             file=sys.stderr,

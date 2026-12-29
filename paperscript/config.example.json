@@ -23,7 +23,7 @@
   "quiet": false,
   "no_color": false,
   "color_theme": "default",
-  "default_status_view": "full",
+  "default_status_view": "summary",
   "command_hint_mode": "auto",
   "release_link_mode": "auto",
   "debug_http": false,

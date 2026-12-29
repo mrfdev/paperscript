@@ -83,7 +83,7 @@ class RecordingLogger:
     def __init__(self) -> None:
         self.messages: list[str] = []
 
-    def log(self, message: str) -> None:
+    def log(self, message: str, *, tone: str | None = None) -> None:
         self.messages.append(message)
 
 
@@ -366,6 +366,103 @@ class PaperAPICacheSafetyTests(unittest.TestCase):
 
 
 class TerminalOutputSafetyTests(unittest.TestCase):
+    def run_terminal(self, server: Path, *args: str, tty: bool = True, **env: str) -> tuple[int, str]:
+        output = io.StringIO()
+        output.isatty = lambda: tty
+        environment = {"TERM": "xterm-256color", "TERM_PROGRAM": "iTerm.app", "COLORTERM": "", "NO_COLOR": ""}
+        environment.update(env)
+        with mock.patch.dict(paperscript.os.environ, environment), mock.patch.object(
+            sys, "argv", ["paperscript.py", "--server-dir", str(server), *args]
+        ), mock.patch.object(sys, "stdout", output), mock.patch.object(sys, "stderr", output), mock.patch.object(
+            paperscript, "run_command", return_value=paperscript.subprocess.CompletedProcess([], 1, "", "")
+        ), mock.patch.object(paperscript, "urlopen", side_effect=AssertionError("Unexpected network")):
+            code = paperscript.main()
+        return code, output.getvalue()
+
+    def test_pastel_status_colors_apply_to_values_even_with_padded_labels(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            server = Path(directory)
+            runtime = server / "paperscript"
+            runtime.mkdir()
+            (runtime / "config.json").write_text('{"server_name":"Warning: failed tests"}', encoding="utf-8")
+            jar = server / "Paper-26.3-273.jar"
+            jar.write_bytes(b"fixture")
+            (runtime / paperscript.LAST_LAUNCHED_JAR_MARKER).write_text(jar.name, encoding="utf-8")
+            state = runtime / "state.json"
+            args = ["status", "--offline"]
+            code, output = self.run_terminal(server, *args)
+            self.assertEqual(code, 0)
+            self.assertIn("\x1b[38;2;147;197;253mServer", output)
+            self.assertIn("\x1b[38;2;255;210;143mno recorded checksum", output)
+            self.assertIn("\x1b[38;2;255;210;143munknown until", output)
+            self.assertNotIn("\x1b[38;2;255;158;173m", output)
+            plain = self.run_terminal(server, *args, "--no-color")[1]
+            self.assertEqual(paperscript.plain_console_text(output), plain)
+            state.write_text(json.dumps({"staged_jar": jar.name, "staged_sha256": paperscript.sha256_file(jar)}))
+            self.assertIn("\x1b[38;2;167;230;188mmatch (", self.run_terminal(server, *args)[1])
+            jar.write_bytes(b"changed")
+            output = self.run_terminal(server, *args)[1]
+            self.assertIn("\x1b[38;2;255;158;173mMISMATCH (", output)
+            self.assertIn("\x1b[38;2;205;180;255m./paperscript.sh", output)
+
+    def test_colors_respect_cli_config_environment_stream_and_terminal_capability(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            server = Path(directory)
+            runtime = server / "paperscript"
+            runtime.mkdir()
+            options = ["status", "--offline"]
+            for env in ({"NO_COLOR": "1"}, {"TERM": "dumb"}, {"tty": False}):
+                self.assertNotIn("\x1b", self.run_terminal(server, *options, **env)[1])
+            self.assertNotIn("\x1b", self.run_terminal(server, *options, "--color", tty=False)[1])
+            fallback = self.run_terminal(server, *options, TERM_PROGRAM="Apple_Terminal")[1]
+            self.assertIn("\x1b[", fallback)
+            self.assertNotIn("38;2;", fallback)
+            rgb = self.run_terminal(server, *options, COLORTERM="truecolor", TERM_PROGRAM="")[1]
+            self.assertIn("\x1b[38;2;", rgb)
+            (runtime / "config.json").write_text('{"no_color":true}')
+            self.assertNotIn("\x1b", self.run_terminal(server, *options)[1])
+            self.assertIn("\x1b[38;2;", self.run_terminal(server, *options, "--color", NO_COLOR="1")[1])
+            self.assertNotIn("\x1b", self.run_terminal(server, "verify")[1])
+            code, failure = self.run_terminal(server, "--color", "verify", NO_COLOR="1")
+            self.assertEqual(code, 1)
+            self.assertIn("\x1b[38;2;255;158;173mError:", failure)
+            self.assertNotIn("\x1b", (runtime / "logs.log").read_text())
+
+    def test_explicit_pastel_theme_is_a_terminal_only_server_preference(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            server = Path(directory)
+            runtime = server / "paperscript"
+            runtime.mkdir()
+            config = runtime / "config.json"
+            config.write_text('{"color_theme":"pastel"}')
+            args = ["status", "--offline"]
+            env = {"NO_COLOR": "1", "TERM_PROGRAM": "", "TERM": "dumb"}
+            code, output = self.run_terminal(server, *args, **env)
+            self.assertEqual(code, 0, output)
+            self.assertIn("\x1b[38;2;147;197;253mServer", output)
+            self.assertNotIn("\x1b", self.run_terminal(server, *args, "--no-color", **env)[1])
+            self.assertNotIn("\x1b", self.run_terminal(server, *args, tty=False, **env)[1])
+            config.write_text('{"color_theme":"pastel","no_color":true}')
+            self.assertNotIn("\x1b", self.run_terminal(server, *args, **env)[1])
+            config.write_text('{"color_theme":"high-contrast"}')
+            self.assertIn("\x1b[97mServer", self.run_terminal(server, *args)[1])
+            config.write_text('{"color_theme":"soft"}')
+            self.assertIn("\x1b[38;2;157;220;217mServer", self.run_terminal(server, *args)[1])
+            self.assertNotIn("\x1b", self.run_terminal(server, *args, **env)[1])
+
+    def test_doctor_colors_badges_and_counts_without_changing_text(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            server = Path(directory)
+            code, output = self.run_terminal(server, "doctor", "--offline")
+            self.assertEqual(code, 1)
+            for badge, rgb in (("PASS", "167;230;188"), ("WARN", "255;210;143"),
+                               ("FAIL", "255;158;173"), ("SKIP", "169;182;200")):
+                self.assertIn(f"\x1b[38;2;{rgb}m[{badge}]", output)
+            self.assertIn("\x1b[38;2;255;158;173m1 failure", output)
+            plain = self.run_terminal(server, "doctor", "--offline", "--no-color")[1]
+            self.assertEqual(paperscript.plain_console_text(output), plain)
+            self.assertEqual(list(server.iterdir()), [])
+
     def test_terminal_safe_text_escapes_every_control_range(self) -> None:
         untrusted = "prefix\x1b[31mred\x1b]52;c;secret\x07\nnext\rline\tend\b\x00\x7f\x85"
 
@@ -815,6 +912,175 @@ class DetectionAndStateTests(unittest.TestCase):
             self.assertEqual(saved["staged_version"], "26.2")
             self.assertEqual(saved["staged_build"], 84)
             self.assertNotIn("current_jar", saved)
+
+
+class DoctorCommandTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.server = Path(directory.name).resolve()
+        self.runtime = self.server / "paperscript"
+        self.runtime.mkdir()
+        self.config = self.runtime / "config.json"
+        self.config.write_text('{"tmux_session":"survival","http_retries":0}\n', encoding="utf-8")
+        self.launcher = self.server / "1MB-minecraft.sh"
+        self.launcher.write_text('_minecraftVersion="26.2"\n_minJavaVersion=26\n_javaBin=""\n', encoding="utf-8")
+        self.last = self.server / "Paper-26.2-83.jar"
+        self.last.write_bytes(executable_jar_bytes(b"previous"))
+        self.marker = self.runtime / paperscript.LAST_LAUNCHED_JAR_MARKER
+        self.marker.write_text(self.last.name + "\n", encoding="utf-8")
+        self.jar = self.server / "Paper-26.2-84.jar"
+        self.jar.write_bytes(executable_jar_bytes())
+        self.state = self.runtime / "state.json"
+        self.state.write_text(json.dumps({
+            "server_dir": str(self.server), "staged_jar": self.jar.name,
+            "staged_version": "26.2", "staged_build": 84,
+            "staged_sha256": paperscript.sha256_file(self.jar),
+        }), encoding="utf-8")
+        self.java = 'java version "27.0.1"'
+        self.tmux = True
+        self.probes = []
+
+    def probe(self, command: list[str]) -> paperscript.subprocess.CompletedProcess:
+        self.probes.append(command)
+        if command == ["java", "-version"]:
+            return paperscript.subprocess.CompletedProcess(command, 0 if self.java else 1, "", self.java)
+        if command[:3] == ["tmux", "has-session", "-t"] and command[3] in ("=survival", "=mcserver"):
+            return paperscript.subprocess.CompletedProcess(command, 0 if self.tmux else 1, "", "")
+        self.fail(f"Unexpected command: {command}")
+
+    def snapshot(self) -> dict:
+        return {
+            path: (path.lstat().st_mtime_ns, path.read_bytes() if path.is_file() and not path.is_symlink() else None)
+            for path in self.server.rglob("*")
+        }
+
+    def doctor(self, *args: str, expected: int = 0, server: Path | None = None) -> str:
+        before = self.snapshot()
+        stdout, stderr = io.StringIO(), io.StringIO()
+        argv = ["paperscript.py", "doctor", "--server-dir", str(server or self.server), "--no-color", *args]
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(
+            sys, "stdout", stdout
+        ), mock.patch.object(sys, "stderr", stderr), mock.patch.object(
+            paperscript, "run_command", side_effect=self.probe
+        ), mock.patch.object(paperscript, "urlopen", side_effect=AssertionError("Unexpected network")):
+            result = paperscript.main()
+        output = stdout.getvalue() + stderr.getvalue()
+        self.assertEqual(result, expected, output)
+        self.assertEqual(self.snapshot(), before, "doctor changed the server directory")
+        return output
+
+    def test_offline_checks_are_read_only_and_do_not_control_tmux_or_run_the_jar(self) -> None:
+        output = self.doctor("--offline")
+        for check in ("Python", "Java", "Permissions", "Disk space", "Config", "State", "Launcher", "tmux"):
+            self.assertIn(f"[PASS] {check}", output)
+        self.assertIn(self.last.name, output)
+        self.assertIn(self.jar.name, output)
+        self.assertIn("SHA-256", output)
+        self.assertIn("[SKIP] PaperMC", output)
+        self.assertIn("0 failures", output)
+        self.assertIn(["tmux", "has-session", "-t", "=survival"], self.probes)
+
+    def test_live_check_ignores_cached_metadata_and_does_not_save_responses_or_contact(self) -> None:
+        cache = self.runtime / "cache"
+        cache.mkdir(mode=0o700)
+        path = cache / "versions.json"
+        path.write_text(json.dumps({
+            "cached_at_epoch": paperscript.time.time(), "data": {"versions": [{"id": "26.2"}]},
+        }), encoding="utf-8")
+        path.chmod(0o600)
+        responses = [
+            {"versions": [{"version": {"id": "26.2", "java": {"version": {"minimum": 28}}}}]},
+            fill_build_payload(build_info()),
+        ]
+        with mock.patch.object(sys.stdin, "isatty", return_value=True), mock.patch.object(
+            paperscript.PaperAPI, "_request_json", side_effect=responses
+        ) as request:
+            output = self.doctor("--contact", "test@example.org", expected=1)
+        self.assertEqual(request.call_args_list, [
+            mock.call(f"{paperscript.API_ROOT}/versions"),
+            mock.call(f"{paperscript.API_ROOT}/versions/26.2/builds"),
+        ])
+        self.assertIn("[PASS] PaperMC", output)
+        self.assertIn("[FAIL] Java", output)
+        self.assertIn("Java 28", output)
+        self.assertNotIn("test@example.org", output)
+
+    def test_failed_checks_are_combined_and_missing_tmux_is_only_a_warning(self) -> None:
+        self.tmux = False
+        self.assertIn("[WARN] tmux", self.doctor("--offline"))
+        self.java = 'openjdk version "25.0.2"'
+        self.jar.write_bytes(executable_jar_bytes(b"modified"))
+        self.last.write_bytes(b"not an executable jar")
+        with mock.patch.object(paperscript.shutil, "disk_usage", return_value=mock.Mock(free=0)), mock.patch.object(
+            paperscript.os, "access", return_value=False
+        ), mock.patch.object(paperscript.PaperAPI, "_request_json", side_effect=paperscript.PaperScriptError("down")):
+            output = self.doctor(expected=1)
+        for check in ("Java", "Last launched JAR", "Next launch JAR", "PaperMC", "Disk space", "Permissions"):
+            self.assertIn(f"[FAIL] {check}", output)
+        self.assertIn("SHA-256 mismatch", output)
+        self.assertIn("6 failures", output)
+        self.assertIn("Java 26", output)
+        self.assertIn("doctor --offline", output)
+
+    def test_checks_invalid_config_state_marker_and_missing_java_independently(self) -> None:
+        self.config.write_text('{"keep_server_jars":-1}', encoding="utf-8")
+        self.state.write_bytes(b"\xff")
+        self.marker.write_text("../outside.jar", encoding="utf-8")
+        self.java = ""
+        output = self.doctor("--offline", expected=1)
+        for check in ("Config", "State", "Marker", "Java"):
+            self.assertIn(f"[FAIL] {check}", output)
+        self.assertIn("keep_server_jars", output)
+        self.assertIn("4 failures", output)
+
+    def test_fresh_install_and_nonexistent_directory_are_never_created(self) -> None:
+        empty = self.server / "fresh"
+        self.assertIn("[FAIL] Setup", self.doctor("--offline", server=empty, expected=1))
+        empty.mkdir()
+        output = self.doctor("--offline", server=empty)
+        self.assertIn("[WARN] Config", output)
+        self.assertIn("init --dry-run", output)
+        self.assertIn("[WARN] Marker", output)
+        self.assertIn("update --dry-run", output)
+
+    def test_rejects_symlinked_json_and_cross_server_or_mismatched_staging_state(self) -> None:
+        for update in ({"staged_jar": "../outside.jar"}, {"server_dir": "/different"},
+                       {"staged_build": 85}, {"expected_sha256": "bad"}, {"staged_sha256": False}):
+            with self.subTest(update=update):
+                self.state.write_text(json.dumps({"staged_jar": self.jar.name, **update}), encoding="utf-8")
+                output = self.doctor("--offline", expected=1)
+                self.assertIn("[FAIL] State", output)
+        self.state.unlink()
+        self.state.symlink_to(self.config)
+        self.assertIn("[FAIL] State", self.doctor("--offline", expected=1))
+
+    def test_warning_for_changed_launcher_and_ambiguity_fails_closed(self) -> None:
+        self.launcher.write_text(
+            '_minecraftVersion="26.3"\n_minJavaVersion=26\n_javaBin="$(touch never-run)"\n', encoding="utf-8"
+        )
+        (self.server / "Paper-26.2-084.jar").write_bytes(executable_jar_bytes())
+        output = self.doctor("--offline", expected=1)
+        self.assertIn("[WARN] Launcher", output)
+        self.assertIn("26.3", output)
+        self.assertIn("[WARN] Java override", output)
+        self.assertIn("[FAIL] Next launch", output)
+        self.assertIn("Ambiguous", output)
+
+    def test_without_marker_doctor_checks_launcher_family_even_if_preview_is_newer(self) -> None:
+        self.marker.unlink()
+        (self.server / "Paper-26.3-109.jar").write_bytes(executable_jar_bytes())
+        (self.server / "Paper-26.2-85.jar").write_bytes(b"corrupt")
+        output = self.doctor("--offline", expected=1)
+        self.assertIn("[WARN] Marker", output)
+        self.assertIn("[FAIL] Configured JAR: Paper-26.2-85.jar", output)
+
+    def test_invalid_runtime_values_are_reported_instead_of_being_passed_to_the_os(self) -> None:
+        self.config.write_text(json.dumps({"tmux_session": "bad\0name"}), encoding="utf-8")
+        self.marker.write_bytes(b"paper-\x0026.jar")
+        output = self.doctor("--offline", expected=1)
+        self.assertIn("[FAIL] Config", output)
+        self.assertIn("[FAIL] Marker", output)
 
 
 class VerifyCommandTests(unittest.TestCase):

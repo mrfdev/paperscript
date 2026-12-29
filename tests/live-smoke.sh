@@ -46,6 +46,7 @@ printf 'Disposable server directory: %s\n' "$SMOKE_ROOT"
   cd "$SMOKE_ROOT"
   ./paperscript.sh --yes --no-color update
   ./paperscript.sh --no-color status --full > status.txt
+  ./paperscript.sh --no-color status --offline > offline.txt
   ./paperscript.sh --no-color verify > verify.txt
 )
 
@@ -75,11 +76,16 @@ assert digest == state["staged_sha256"]
 assert digest == state["expected_sha256"]
 
 status = (root / "status.txt").read_text(encoding="utf-8")
+offline = (root / "offline.txt").read_text(encoding="utf-8")
 verify = (root / "verify.txt").read_text(encoding="utf-8")
 assert f"version {state['staged_version']}, build #{state['staged_build']}" in status
 assert "channel STABLE" in status
 assert str(jar_path) in status
 assert "latest stable build for the launcher family is already staged" in status
+assert f"match ({jar_path.name})" in offline
+assert "offline (no PaperMC requests)" in offline
+assert "Last known STABLE" in offline
+assert "unknown until an online check succeeds" in offline
 assert "Recorded staging channel: STABLE" in verify
 assert "API channel: STABLE" in verify
 assert "Newest managed SHA-256 matches API expected SHA: yes" in verify

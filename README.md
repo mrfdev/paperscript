@@ -1,10 +1,10 @@
 # PaperScript
 
-**PaperScript 5.2.2 build 056 · 2026-12-28**
+**PaperScript 5.3.0 build 057 · 2026-12-29**
 
 PaperScript uses the PaperMC Fill v3 downloads service to stage Paper JARs on demand. It verifies each download and publishes the versioned JAR beside the one already in use. Start, stop, and restart the server through your usual workflow.
 
-**New in 5.2.2** · [Preview archive moves and deletions](#update) before staging, [verify the predicted next JAR](#verify) with `verify --next`, and [preview setup](#init) without writing files. Suggested commands now keep your explicit `--server-dir`.
+**New in 5.3.0** · [`status`](#status) shows what ran last, what should launch next and which action to take. Use [`status --offline`](#offline-status) during an outage and [`doctor`](#doctor) to check a server without changing its files.
 
 On **2026-12-27**, PaperMC listed [26.3 build 278](https://fill.papermc.io/v3/projects/paper/versions/26.3/builds) as `STABLE` and [26.4.1 build 91](https://fill.papermc.io/v3/projects/paper/versions/26.4.1/builds) as `BETA`. The bundled launcher stays on 26.3. See [Testing Paper 26.4.1 Beta](#testing-paper-2641-beta) to try the preview separately.
 
@@ -67,9 +67,10 @@ Bash still has a place here, which is why the launcher remains a simple `papersc
 - Provides explicit `cleanup --server-jars --keep N --dry-run` reconciliation.
 - Serializes staging and root-JAR cleanup with a per-server lock.
 - Refuses overlapping launcher runs with a fail-closed lock held for the JVM lifetime.
-- Detects likely running servers and tmux sessions for read-only status only.
-- Supports `--dry-run`, `--quiet`, `--no-color`, and per-server config defaults.
-- Supports color themes and a compact or full status view.
+- Detects likely running servers and checks the exact tmux session name without controlling either.
+- Uses [pastel terminal colors](#terminal-colors) for check results and command hints, with plain text for logs and pipes.
+- Offers summary, compact and full status views, including offline access to local checks and dated release data.
+- Diagnoses launcher settings, Java, permissions, free space, recorded checksums and PaperMC access with `doctor`.
 - Keeps each target server's runtime files isolated inside that server's `paperscript/` directory.
 
 ## Requirements
@@ -79,7 +80,8 @@ Bash still has a place here, which is why the launcher remains a simple `papersc
 - Python `3.9+`
 - `python3` available on your path
 - `lsof` and `ps` for the optional read-only running-server checks
-- `tmux` only if you want its session shown in read-only status
+- `tmux` for the optional session check in `status --full` and `doctor`
+- `java` on `PATH` for the compatibility check in `doctor` and for launching the server. Staging and verification work without Java.
 
 No third-party Python packages are required.
 
@@ -91,6 +93,7 @@ For a central checkout that targets an existing server, clone separately and pas
 git clone https://github.com/mrfdev/PaperScript.git /opt/PaperScript
 cd /opt/PaperScript
 chmod +x paperscript.sh paperscript/paperscript.py
+./paperscript.sh --server-dir /srv/minecraft/live doctor --offline
 ./paperscript.sh --server-dir /srv/minecraft/live status
 ```
 
@@ -146,6 +149,8 @@ From the server root, check the current state and preview the changes. If you us
 ./paperscript.sh status
 ./paperscript.sh update --dry-run
 ```
+
+Upgrading from 5.2.2? PaperScript keeps your saved view. Try `./paperscript.sh status --summary`, then set `"default_status_view": "summary"` in `paperscript/config.json` if you want it every time. For a first check without writing any files, run `./paperscript.sh doctor --offline`.
 
 Review the proposed download, archive moves and permanent deletions. When ready, stage the latest eligible build for the launcher's Minecraft version on the configured channel (`STABLE` by default). Running `./paperscript.sh` without a command also runs `update`.
 
@@ -216,46 +221,61 @@ Examples:
 
 ### `status`
 
-Shows PaperScript, launcher, staged-JAR, retention, and release state, including the newest preview release beyond stable when one exists. With command hints enabled, `status` suggests `update --dry-run` and offers `verify --next` when it can identify a single numeric JAR for the next launch.
+`status` shows local information before looking up releases. Start with **Last launched** and **Next launch**. A pending build takes effect on the next manual start. The process line shows likely matching PIDs, which cannot prove which JAR a running JVM loaded.
 
-The normal full view can include:
+| Command | What it shows |
+| --- | --- |
+| `./paperscript.sh status` | Your saved view. New configs default to `summary`. |
+| `./paperscript.sh status --summary` | Server, process, update channel, launch plan, recorded checksum, releases and a suggested next step. |
+| `./paperscript.sh status --compact` | Launch plan and update result. Looks up just the selected family when known and skips hashing, the release list and storage details. |
+| `./paperscript.sh status --full` | Adds paths, server port, tmux, full digests, channels, retention, archive counts, cache settings and command hints. |
 
-- PaperScript version, build number, and release date
-- server directory and runtime directory
-- server label
-- tmux session name and whether it currently exists
-- manual/external lifecycle policy
-- server properties detection
-- configured server port
-- running server detection
-- newest managed jar, full path, version, build, staged channel, and SHA-256
-- last launcher-selected jar, including a clearly labelled legacy marker when applicable
-- the predicted next JAR for the family in the last launcher marker, including legacy fallback state; PaperScript does not execute or infer later edits to `_minecraftVersion`
-- stored expected SHA-256 from the last PaperScript stage
-- newest stable release
-- newest release on the configured update channel, when that channel differs from `STABLE`
-- update status for the launcher family on the configured update channel
-- newest channels for the current stable version
-- newest preview release beyond stable
-- server-root retention and bounded archive settings
-- historical backup/archive counts and cleanup suggestions when useful
+For example, the launcher last selected 26.3 build 270. You staged build 278 and also downloaded a newer preview in another family. The marker keeps the next launch prediction on 26.3.
 
-Status views:
+```text
+Last launched         : Paper-26.3-270.jar
+Next launch           : Paper-26.3-278.jar (pending next manual start)
+Newest local JAR      : Paper-26.4.1-91.jar
+```
 
-- `./paperscript.sh status`
-  Full status view
-- `./paperscript.sh status --compact`
-  Shorter overview
-- `./paperscript.sh status --full`
-  Force full mode even if config defaults to compact
+The prediction uses the highest numeric build for the version in `paperscript/last-launched-jar.txt`. If a readable `1MB-minecraft.sh` now targets a different version, check the launcher before starting. If the marker is absent, the prediction is unknown and the update comparison uses the newest managed JAR. Tied build numbers are reported as ambiguous.
 
-Examples:
+**Recorded SHA-256** checks the JAR named in `state.json` against the locally saved digests. Check the filename on that line, especially after staging a preview. Use [`verify --next`](#verify) for a fresh PaperMC checksum of the predicted JAR. A local mismatch calls for investigation before starting the server.
+
+#### Offline status
 
 ```bash
-./paperscript.sh status
-./paperscript.sh status --compact
-./paperscript.sh --server-dir /srv/mc/live status
+./paperscript.sh status --offline
+./paperscript.sh status --offline --full
+./paperscript.sh --server-dir /srv/mc/live status --no-metadata-cache
 ```
+
+`status --offline` reads local files and checks local processes without contacting PaperMC, creating directories, updating config, writing logs or refreshing the cache. Use `--no-metadata-cache` with `--offline` to ignore saved release data too.
+
+Normal `status` can use recent metadata for 300 seconds by default. **Release data** identifies live responses and the age of cached data. If a lookup fails, the local report remains available. In offline mode or after a failed lookup, **Last known** shows a previously cached build for the selected version and update channel when available. Expired entries are marked `stale cache`. **Update status** stays `unknown`, even when the cached number matches the local JAR.
+
+A successful local report exits `0`, including during an outage. Use `doctor` for a live connectivity check with a failing exit code. Staging and `verify` always require fresh metadata. Only `status` and `doctor` accept `--offline`.
+
+### `doctor`
+
+Run this before staging, on a fresh install or when the launch plan looks wrong. Both modes are read-only. They never source the launcher, run a JAR, send tmux keys, take a staging lock or write to the server directory.
+
+```bash
+./paperscript.sh doctor
+./paperscript.sh doctor --offline
+./paperscript.sh --server-dir /srv/mc/live doctor --timeout 5 --tmux-session production
+```
+
+| Check | What to look for |
+| --- | --- |
+| Python, config and state | Python 3.9+, valid JSON, supported settings and a recorded JAR that belongs to this server. Fix reported errors in the named files. |
+| Launcher and JARs | The literal `_minecraftVersion` in `1MB-minecraft.sh`, the marker, ambiguous builds, executable JAR entry points and recorded SHA-256 values. Before the first manual launch the marker can be absent. The doctor still checks the highest numeric JAR for the configured version. |
+| Java | `java -version` on `PATH` against the detected Paper and launcher requirements. The bundled launcher requires Java 26. Check a custom `_javaBin` separately. |
+| Permissions and disk | Access to the server and existing runtime paths, plus space for a new JAR and a reserve of 64 MiB or 10%, whichever is larger. The estimate uses release metadata when available, otherwise a local JAR size or just the reserve. Staging repeats the actual write and space checks. |
+| PaperMC | A live metadata request that bypasses the cache. `--offline` skips it. Neither mode downloads a JAR. |
+| tmux | An exact session-name lookup. If you do not use tmux, you can ignore this warning. |
+
+`[PASS]` means the check succeeded. `[WARN]` calls out an optional or incomplete check. `[SKIP]` marks the network check in offline mode. `[FAIL]` identifies a problem to fix. The final count gives exit code `1` for any failure and `0` otherwise. Invalid CLI arguments exit `2`. An unsafe runtime path or missing server directory can stop setup before the individual checks run.
 
 ### `stable`
 
@@ -303,7 +323,7 @@ Examples:
 
 For example, if the launcher last selected `Paper-26.3-270.jar` and you staged both `Paper-26.3-278.jar` and `Paper-26.4.1-91.jar`, `verify --next` checks 26.3 build 278. Plain `verify` checks 26.4.1 build 91.
 
-`--next` assumes the launcher's configured version is unchanged since the last launch. PaperScript does not execute the launcher or read later edits to `_minecraftVersion`. A valid legacy marker can identify the version if a numeric build is available. If the marker is missing, invalid or changes during verification, or if the highest numeric build is missing or ambiguous, the command exits with status `1` without falling back to another version.
+`verify --next` assumes the launcher's configured version is unchanged since the last launch. It follows the marker even if you have edited `_minecraftVersion`. Use `doctor` to check for a difference. A valid legacy marker can identify the version if a numeric build is available. If the marker is missing, invalid or changes during verification, or if the highest numeric build is missing or ambiguous, the command exits with status `1` without falling back to another version.
 
 Both modes hold the per-server mutation lock, hash the selected JAR through a no-follow file descriptor and check that its path, inode, contents and selection remain unchanged. They compare every applicable digest in `state.json` and fetch a fresh SHA-256 for the exact build from the Paper API. The output also reports the recorded staging channel when available and the current API channel.
 
@@ -479,6 +499,27 @@ Examples:
 ./paperscript.sh init --dry-run
 ```
 
+## Terminal colors
+
+PaperScript uses pastel colors automatically in iTerm2 and other detected true-color terminals. Ordinary text keeps your terminal's foreground color, so labels and results stand out. The text still identifies each result when colors are off.
+
+| Color | Meaning |
+| --- | --- |
+| Blue `#93C5FD` | Information and field labels |
+| Mint `#A7E6BC` | Passed checks, matching checksums and successful staging |
+| Amber `#FFD28F` | Warnings, missing checksums, stale data and proposed deletions |
+| Rose `#FF9EAD` | Failures and checksum mismatches |
+| Lavender `#CDB4FF` | Suggested commands and routine dry-run steps |
+| Gray `#A9B6C8` | Skipped checks, inactive counts and offline mode |
+
+If a terminal shows plain text, try `--color` for one run. It overrides `NO_COLOR`, `TERM=dumb` and the per-server `no_color` preference. To opt in for a single server that inherits `NO_COLOR`, set `"color_theme": "pastel"` in its `paperscript/config.json`. You can still turn styling off with `--no-color` or `"no_color": true`. Logs, pipes and redirected output stay plain.
+
+```bash
+./paperscript.sh status --offline --color
+./paperscript.sh doctor --color
+./paperscript.sh update --dry-run --no-color
+```
+
 ## Global Options
 
 - `--server-dir PATH`
@@ -488,25 +529,27 @@ Examples:
 - `--user-agent VALUE`
   Full custom User-Agent header. Precedence is this option, `PAPERSCRIPT_USER_AGENT`, then the `user_agent` config value. Without a full override or interactive legacy contact, PaperScript uses the built-in default.
 - `--tmux-session NAME`
-  tmux session to display in read-only status. Precedence is this option, `PAPERSCRIPT_TMUX_SESSION`, the config value, then `mcserver`.
+  Exact tmux session name for `status --full` and `doctor`. Precedence is this option, `PAPERSCRIPT_TMUX_SESSION`, the config value, then `mcserver`.
 - `--timeout SECONDS`
   HTTP timeout in seconds. Default comes from `config.json` and is `30` unless changed.
 - `--debug-http`
   Log HTTP request attempts and retries for Paper API troubleshooting.
 - `--no-metadata-cache`
   Bypass the local Paper API metadata cache for this run.
+- `--offline`
+  Run `status` or `doctor` with local checks only and no runtime writes. Works before or after either command.
 - `--yes`
   Accept prompts automatically where it is safe to do so.
 - `--force`
   Allow the same build to be selected again. PaperScript still refuses to overwrite an existing JAR whose checksum differs.
 - `--dry-run`
-  Preview downloads, moves and archive deletions without changing JARs. Only `init --dry-run` guarantees no runtime writes.
+  Preview downloads, moves and archive deletions without changing JARs. These previews can write runtime files. `init --dry-run` previews setup without any writes.
 - `--quiet`
-  Suppress normal console output. Logs still go to `paperscript/logs.log`.
-- `--no-color`
-  Disable ANSI colors in terminal output.
+  Suppress normal console output. `doctor`, `status --offline` and `init --dry-run` skip the activity log entirely.
+- `--color`, `--no-color`
+  Enable or disable [terminal colors](#terminal-colors) for one command.
 
-`--yes`, `--force`, `--dry-run`, `--quiet`, `--no-color`, `--server-dir`, `--user-agent`, `--tmux-session`, `--contact`, and `--timeout` also work after the command, so both styles below work. Put `--debug-http` and `--no-metadata-cache` before the command.
+You can put global options before or after the command, including `--debug-http` and `--no-metadata-cache`. These two examples are equivalent.
 
 ```bash
 ./paperscript.sh --yes --force stable --download
@@ -562,13 +605,13 @@ Detection never controls that process. Staging does not run a stop command, send
 Examples:
 
 ```bash
-./paperscript.sh --tmux-session production status
-PAPERSCRIPT_TMUX_SESSION=test-server ./paperscript.sh status
+./paperscript.sh --tmux-session production status --full
+PAPERSCRIPT_TMUX_SESSION=test-server ./paperscript.sh doctor --offline
 ```
 
 ## Logging And Runtime Files
 
-PaperScript stores its runtime files inside the visible `paperscript/` directory:
+Normal online `status` can create runtime directories, update config, log output and cache metadata. `status --offline`, `doctor` and `init --dry-run` leave these files untouched. PaperScript stores its runtime files inside the visible `paperscript/` directory.
 
 - `paperscript/config.example.json`
   Tracked config template for the repo
@@ -631,7 +674,7 @@ Current default config:
   "quiet": false,
   "no_color": false,
   "color_theme": "default",
-  "default_status_view": "full",
+  "default_status_view": "summary",
   "command_hint_mode": "auto",
   "release_link_mode": "auto",
   "debug_http": false,
@@ -647,7 +690,7 @@ Useful per-server settings:
 - `server_name`
   Friendly label for status output
 - `tmux_session`
-  Session to display in read-only status
+  Exact session name to check in `status --full` and `doctor`
 - `keep_backups`
   Threshold used by `status` to suggest trimming legacy backup files. To retain that many files, pass `cleanup --backups --keep N` explicitly; `cleanup --backups` alone deletes all legacy backup items.
 - `keep_server_jars`
@@ -663,17 +706,17 @@ Useful per-server settings:
 - `metadata_cache_enabled`
   Enable or disable the local Paper API metadata cache. Cached metadata can influence display and preliminary selection, but fresh API data recomputes every latest-build policy and authenticates every exact-build staging operation.
 - `metadata_cache_ttl_seconds`
-  How long cached metadata stays valid before PaperScript refreshes it. Defaults to `300` seconds; update/staging checks always fetch fresh metadata.
+  How long cached metadata stays valid for release discovery. Defaults to `300` seconds. Only the offline or degraded status display can show older data, labelled as stale.
 - `quiet`
   Suppress normal console output while retaining the activity log
 - `no_color`
   Disable ANSI colors by default
 - `color_theme`
-  Theme name. Current options: `default`, `soft`, `high-contrast`
+  `default` uses pastel blue labels, `soft` uses teal labels, and `high-contrast` uses the terminal's bright ANSI palette. The first two fall back to ANSI colors without detected true-color support. `pastel` explicitly enables 24-bit colors in the terminal for this server.
 - `default_status_view`
-  `full` or `compact`
+  `summary` (default), `full` or `compact`. A command-line view flag overrides it for one run.
 - `command_hint_mode`
-  `auto`, `always`, or `never`
+  `auto` suggests a next step in the summary, `always` expands the list of commands there and `never` hides command hints.
 - `release_link_mode`
   `auto`, `always`, or `never`
 - `debug_http`
@@ -870,7 +913,7 @@ Run `bash -n` separately for each script; additional filenames in a single invoc
 
 The drift checks compare the documented config with the runtime defaults and tracked example config, keep `paperscript/todo.log` equal to the runtime's `TODO_TEMPLATE`, and compare the README's launcher defaults, layout example, and CLI version example with the bundled launcher's Minecraft and Java settings. Update those references together when changing defaults; dated release observations remain historical evidence.
 
-The suite checks that command hints preserve quoted server paths, `init --dry-run` leaves files untouched, staging previews match actual archive operations, and `verify --next` rejects ambiguous or changing selections. It also covers release channels, fresh API authorization and checksums, metadata caching, terminal output, atomic state and config writes, download limits, JAR validation, locks, retention and rollback. Launcher tests use a disposable fake `java` executable and never start a real server.
+The suite checks all status views, timeouts, expired or malformed cache entries, offline operation and read-only `doctor` checks. It exercises missing tools, bad settings, changed JARs and low disk space in disposable directories. It also checks quoted command hints, setup previews, release channels, fresh API authorization, checksums, terminal output, atomic writes, download limits, JAR validation, locks, retention and rollback. Launcher tests use a disposable fake `java` executable and never start a real server.
 
 Run the opt-in live PaperMC smoke test:
 
@@ -878,7 +921,7 @@ Run the opt-in live PaperMC smoke test:
 ./tests/live-smoke.sh
 ```
 
-The live test creates a temporary server root, uses the shipped `STABLE` channel defaults, requires a stable release at least as new as 26.3, stages the canonical `Paper-{version}-{build}.jar`, verifies its SHA-256, confirms `status` detects its version/build/channel/path, and runs `verify`. It never starts or stops a server. The temporary jar and runtime files are removed afterward.
+The live test creates a temporary server root, uses the shipped `STABLE` channel defaults, requires a stable release at least as new as 26.3 and stages the canonical `Paper-{version}-{build}.jar`. It checks full status, the offline checksum and last-known build, then runs `verify` against PaperMC. It never starts or stops a server. The temporary JAR and runtime files are removed afterward.
 
 To retain the disposable directory for troubleshooting:
 
@@ -896,7 +939,7 @@ Current completed production foundations include manual non-disruptive transacti
 
 - corrupt-cache preservation and diagnostics
 - manual review/application of the launcher diff to the canonical `1MB-minecraft.sh`
-- read-only doctor checks, machine-readable status, and granular documented exit codes
+- machine-readable status and more granular exit codes
 - review of the Codex Security report's Security Objectives and Assumptions sections
 - broader failure-injection, CLI integration, and launcher compatibility tests
 
