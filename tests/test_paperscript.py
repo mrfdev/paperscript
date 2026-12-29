@@ -426,7 +426,14 @@ class TerminalOutputSafetyTests(unittest.TestCase):
             code, failure = self.run_terminal(server, "--color", "verify", NO_COLOR="1")
             self.assertEqual(code, 1)
             self.assertIn("\x1b[38;2;255;158;173mError:", failure)
-            self.assertNotIn("\x1b", (runtime / "logs.log").read_text())
+
+            # A failed verify can exit before it writes a log entry.
+            code, initialized = self.run_terminal(server, "init", "--yes", "--color", NO_COLOR="1")
+            self.assertEqual(code, 0, initialized)
+            self.assertIn("\x1b[38;2;167;230;188mInit finished.", initialized)
+            log = (runtime / "logs.log").read_text(encoding="utf-8")
+            self.assertIn("Init finished.", log)
+            self.assertNotIn("\x1b", log)
 
     def test_explicit_pastel_theme_is_a_terminal_only_server_preference(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
