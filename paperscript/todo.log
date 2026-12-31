@@ -27,7 +27,7 @@ Safe jar staging
       and report corrupt JSON instead of silently replacing it.
 - [x] Write metadata cache atomically through validated directory descriptors and reject
       unsafe cache directories and leaves.
-- [ ] Preserve a corrupt cache for diagnosis before refreshing it.
+- [x] Preserve bounded private samples of corrupt cache entries before refreshing them.
 - [x] Validate and contain every configured path. Reject filesystem roots, traversal,
       unsafe symlinks, and jar filename patterns that are not plain .jar basenames.
 - [x] Namespace runtime state and locks by canonical server directory so one PaperScript
@@ -73,7 +73,7 @@ Validation and operator feedback
       identity without controlling the tmux session.
 - [x] Make verify fail closed: require a valid SHA-256 for production downloads and return
       nonzero status for mismatch or unverifiable state.
-- [ ] Add machine-readable JSON output and documented exit codes for current, update
+- [x] Add status --json output and documented exit codes for current, update
       available, staged, no-op, mismatch, degraded/API unavailable, and invalid config.
 - [ ] Review the Codex Security report.md Security Objectives and Assumptions sections,
       then reconcile accepted guarantees with repository documentation, tests, and deployment guidance.
@@ -86,9 +86,11 @@ Tests
       on macOS and Ubuntu with the minimum supported Python 3.9.
 - [x] Add an opt-in live PaperMC smoke test that stages and verifies a stable JAR in a
       disposable server directory without starting or stopping a server.
-- [ ] Add hermetic CLI integration tests using a local HTTP fixture and disposable server
+- [x] Add hermetic CLI integration tests using mocked HTTP responses and disposable server
       roots for download retries, corrupt responses/cache, checksum mismatch, and exits.
-- [ ] Add failure-injection tests for concurrent runs, signals at every staging boundary,
-      full disks, path traversal and symlinks, corrupt JSON, and cross-filesystem paths.
+- [x] Test competing staging commands, interrupted streams and publication, simulated
+      full disks and recovery of active jars, backups and state after a failed stage.
+- [ ] Extend failure injection to signals at every staging boundary and cross-filesystem
+      paths, including traversal and symlink races.
 - [ ] Add manual or scheduled project CI smoke coverage for Java/Paper compatibility without
       turning server updates themselves into scheduled production automation.

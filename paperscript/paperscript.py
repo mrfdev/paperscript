@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import fcntl
 import hashlib
 import http.client
@@ -49,6 +50,11 @@ STAGE_SELECTION_LATEST_PREVIEW = "latest-preview"
 TRANSIENT_HTTP_CODES = {429, 500, 502, 503, 504, 520, 521, 522, 523, 524}
 STAGING_FREE_SPACE_RESERVE_BYTES = 64 * 1024 * 1024
 MAX_JAR_MANIFEST_BYTES = 1024 * 1024
+MAX_CACHE_BYTES = 8 * 1024 * 1024
+CACHE_EVIDENCE_FILE = "corrupt-cache.json"
+CACHE_EVIDENCE_PREFIX = 16 * 1024
+CACHE_EVIDENCE_COUNT = 4
+MAX_CACHE_EVIDENCE_BYTES = 96 * 1024
 JAR_MANIFEST_PATH = "META-INF/MANIFEST.MF"
 COMMAND_NAMES = {
     "update",
@@ -154,7 +160,7 @@ Safe jar staging
       and report corrupt JSON instead of silently replacing it.
 - [x] Write metadata cache atomically through validated directory descriptors and reject
       unsafe cache directories and leaves.
-- [ ] Preserve a corrupt cache for diagnosis before refreshing it.
+- [x] Preserve bounded private samples of corrupt cache entries before refreshing them.
 - [x] Validate and contain every configured path. Reject filesystem roots, traversal,
       unsafe symlinks, and jar filename patterns that are not plain .jar basenames.
 - [x] Namespace runtime state and locks by canonical server directory so one PaperScript
@@ -200,7 +206,7 @@ Validation and operator feedback
       identity without controlling the tmux session.
 - [x] Make verify fail closed: require a valid SHA-256 for production downloads and return
       nonzero status for mismatch or unverifiable state.
-- [ ] Add machine-readable JSON output and documented exit codes for current, update
+- [x] Add status --json output and documented exit codes for current, update
       available, staged, no-op, mismatch, degraded/API unavailable, and invalid config.
 - [ ] Review the Codex Security report.md Security Objectives and Assumptions sections,
       then reconcile accepted guarantees with repository documentation, tests, and deployment guidance.
@@ -213,10 +219,12 @@ Tests
       on macOS and Ubuntu with the minimum supported Python 3.9.
 - [x] Add an opt-in live PaperMC smoke test that stages and verifies a stable JAR in a
       disposable server directory without starting or stopping a server.
-- [ ] Add hermetic CLI integration tests using a local HTTP fixture and disposable server
+- [x] Add hermetic CLI integration tests using mocked HTTP responses and disposable server
       roots for download retries, corrupt responses/cache, checksum mismatch, and exits.
-- [ ] Add failure-injection tests for concurrent runs, signals at every staging boundary,
-      full disks, path traversal and symlinks, corrupt JSON, and cross-filesystem paths.
+- [x] Test competing staging commands, interrupted streams and publication, simulated
+      full disks and recovery of active jars, backups and state after a failed stage.
+- [ ] Extend failure injection to signals at every staging boundary and cross-filesystem
+      paths, including traversal and symlink races.
 - [ ] Add manual or scheduled project CI smoke coverage for Java/Paper compatibility without
       turning server updates themselves into scheduled production automation.
 """
@@ -300,6 +308,25 @@ CONFIG_CHOICES = {
 
 class PaperScriptError(Exception):
     """Raised when the script cannot continue safely."""
+
+
+class InvalidConfig(PaperScriptError):
+    """The server configuration could not be loaded or validated."""
+
+
+STATUS_EXIT_CODES = {
+    "current": 0, "error": 1, "update_available": 10, "staged": 11, "no_op": 12,
+    "mismatch": 20, "degraded": 21, "invalid_config": 22, "interrupted": 130,
+}
+
+
+def emit_status_json(outcome: str, local: dict | None = None, releases: dict | None = None) -> int:
+    code = STATUS_EXIT_CODES[outcome]
+    print(json.dumps({
+        "schema_version": 1, "outcome": outcome, "exit_code": code,
+        "local": local, "releases": releases,
+    }, allow_nan=False, sort_keys=True))
+    return code
 
 
 @dataclass(frozen=True)
@@ -389,6 +416,15 @@ class StatusReleases:
     family: BuildInfo | None
     preview: BuildInfo | None
     stable_channels: dict[str, BuildInfo]
+
+    def outcome(self, current: JarInfo | None, pending: bool, allow_upgrade: bool) -> str:
+        if current is None:
+            return "update_available" if self.latest else "no_op"
+        if not self.family or self.family.build_id < current.build:
+            return "no_op"
+        if self.family.build_id > current.build:
+            return "update_available" if allow_upgrade else "no_op"
+        return "staged" if pending else "current"
 
 
 @dataclass(frozen=True)
@@ -693,51 +729,49 @@ def open_safe_cache_directory(path: Path, *, create: bool = True) -> int | None:
     return descriptor
 
 
-def read_safe_cache_text(directory_descriptor: int, leaf_name: str) -> str | None:
-    """Read one regular cache inode relative to an already-validated directory."""
+def cache_leaf_stat(directory_descriptor: int, leaf_name: str) -> os.stat_result | None:
     try:
-        before = os.stat(
-            leaf_name,
-            dir_fd=directory_descriptor,
-            follow_symlinks=False,
-        )
-    except (FileNotFoundError, OSError):
+        return os.stat(leaf_name, dir_fd=directory_descriptor, follow_symlinks=False)
+    except FileNotFoundError:
         return None
+
+
+def cache_identity(info: os.stat_result | None) -> tuple[int, ...] | None:
+    if info is None:
+        return None
+    return (
+        info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_nlink,
+        info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+    )
+
+
+def read_safe_cache_bytes(
+    directory_descriptor: int, leaf_name: str, before: os.stat_result, limit: int,
+) -> bytes:
+    """Keep corrupt bytes intact without following links or waiting on a substituted FIFO."""
     if (
         not stat.S_ISREG(before.st_mode)
+        or before.st_nlink != 1
         or (hasattr(os, "geteuid") and before.st_uid != os.geteuid())
         or stat.S_IMODE(before.st_mode) & 0o022
     ):
-        return None
+        raise PaperScriptError("Unsafe metadata cache file.")
 
-    flags = os.O_RDONLY
+    flags = os.O_RDONLY | os.O_NONBLOCK
     flags |= getattr(os, "O_NOFOLLOW", 0)
     flags |= getattr(os, "O_CLOEXEC", 0)
+    descriptor = os.open(leaf_name, flags, dir_fd=directory_descriptor)
     try:
-        descriptor = os.open(
-            leaf_name,
-            flags,
-            dir_fd=directory_descriptor,
-        )
-    except OSError:
-        return None
-    try:
-        after = os.fstat(descriptor)
-        if (
-            not stat.S_ISREG(after.st_mode)
-            or (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino)
-            or (hasattr(os, "geteuid") and after.st_uid != os.geteuid())
-            or stat.S_IMODE(after.st_mode) & 0o022
-        ):
-            return None
-        with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
-            descriptor = -1
-            return handle.read()
-    except (OSError, UnicodeDecodeError):
-        return None
+        if cache_identity(before) != cache_identity(os.fstat(descriptor)):
+            raise PaperScriptError("Metadata cache file changed before reading.")
+        expected = min(before.st_size, limit)
+        with os.fdopen(descriptor, "rb", closefd=False) as handle:
+            data = handle.read(expected)
+        if len(data) != expected or cache_identity(before) != cache_identity(os.fstat(descriptor)):
+            raise PaperScriptError("Metadata cache file changed while reading.")
+        return data
     finally:
-        if descriptor >= 0:
-            os.close(descriptor)
+        os.close(descriptor)
 
 
 def atomic_write_cache_text(
@@ -754,14 +788,15 @@ def atomic_write_cache_text(
     flags |= getattr(os, "O_CLOEXEC", 0)
     try:
         for _ in range(16):
-            temporary_name = f".{leaf_name}.{secrets.token_hex(16)}.tmp"
+            candidate = f".{leaf_name}.{secrets.token_hex(16)}.tmp"
             try:
                 descriptor = os.open(
-                    temporary_name,
+                    candidate,
                     flags,
                     mode,
                     dir_fd=directory_descriptor,
                 )
+                temporary_name = candidate
                 break
             except FileExistsError:
                 continue
@@ -1224,17 +1259,23 @@ class PaperAPI:
         if directory_descriptor is None:
             return None
         try:
-            cache_text = read_safe_cache_text(
-                directory_descriptor,
-                self._cache_leaf_name(label),
-            )
-            if cache_text is None:
+            leaf = self._cache_leaf_name(label)
+            info = cache_leaf_stat(directory_descriptor, leaf)
+            if info is None or info.st_size > MAX_CACHE_BYTES:
                 return None
-            payload = json.loads(cache_text)
-        except (ValueError, RecursionError):
+            raw = read_safe_cache_bytes(directory_descriptor, leaf, info, MAX_CACHE_BYTES)
+        except (PaperScriptError, OSError):
             return None
         finally:
             os.close(directory_descriptor)
+        return self._decode_cache_entry(raw)
+
+    @staticmethod
+    def _decode_cache_entry(raw: bytes) -> tuple[Any, float] | None:
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (ValueError, RecursionError):
+            return None
         if not isinstance(payload, dict):
             return None
         cached_at = payload.get("cached_at_epoch")
@@ -1269,7 +1310,36 @@ class PaperAPI:
             self._log_http(f"Using cached metadata ({format_duration(age_seconds)}) for {label}")
         return data
 
-    def _save_cache(self, label: str, data: Any) -> None:
+    @staticmethod
+    def _preserve_corrupt_cache(fd: int, leaf: str, size: int, raw: bytes) -> None:
+        """One private, bounded history. Never use these bytes for metadata lookups."""
+        existing = cache_leaf_stat(fd, CACHE_EVIDENCE_FILE)
+        history_format = "paperscript-corrupt-cache-v1"
+        entries = []
+        if existing is not None:
+            if existing.st_size > MAX_CACHE_EVIDENCE_BYTES:
+                raise PaperScriptError("Cache diagnostic history is oversized.")
+            previous = json.loads(read_safe_cache_bytes(fd, CACHE_EVIDENCE_FILE, existing, MAX_CACHE_EVIDENCE_BYTES))
+            if (
+                not isinstance(previous, dict) or previous.get("format") != history_format
+                or not isinstance(previous.get("entries"), list)
+                or not all(isinstance(item, dict) for item in previous["entries"])
+            ):
+                raise PaperScriptError("Unrecognized cache diagnostic history.")
+            entries = previous["entries"]
+        entries.append({
+            "leaf": leaf, "saved_at": utc_now(), "size": size,
+            "prefix_base64": base64.b64encode(raw[:CACHE_EVIDENCE_PREFIX]).decode("ascii"),
+        })
+        history = {"format": history_format, "entries": entries[-CACHE_EVIDENCE_COUNT:]}
+        content = json.dumps(history, allow_nan=False, sort_keys=True) + "\n"
+        if len(content) > MAX_CACHE_EVIDENCE_BYTES:
+            raise PaperScriptError("Cache diagnostic history would exceed its size limit.")
+        if cache_identity(existing) != cache_identity(cache_leaf_stat(fd, CACHE_EVIDENCE_FILE)):
+            raise PaperScriptError("Cache diagnostic history changed during refresh.")
+        atomic_write_cache_text(fd, CACHE_EVIDENCE_FILE, content)
+
+    def _save_cache(self, label: str, data: Any, *, parse: Callable[[Any], Any] | None = None) -> None:
         directory_descriptor = self._open_cache_directory()
         if directory_descriptor is None:
             return
@@ -1279,12 +1349,32 @@ class PaperAPI:
             "data": data,
         }
         try:
-            atomic_write_cache_text(
-                directory_descriptor,
-                self._cache_leaf_name(label),
-                json.dumps(payload, indent=2, sort_keys=True) + "\n",
-                mode=0o600,
-            )
+            content = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
+            if len(content) > MAX_CACHE_BYTES:
+                return
+            # Serialize the short read/rotate/replace sequence, never the network request.
+            fcntl.flock(directory_descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            leaf = self._cache_leaf_name(label)
+            before = cache_leaf_stat(directory_descriptor, leaf)
+            if before is not None and not stat.S_ISLNK(before.st_mode):
+                oversized = before.st_size > MAX_CACHE_BYTES
+                limit = CACHE_EVIDENCE_PREFIX if oversized else MAX_CACHE_BYTES
+                raw = read_safe_cache_bytes(directory_descriptor, leaf, before, limit)
+                entry = None if oversized else self._decode_cache_entry(raw)
+                if entry is not None and parse:
+                    try:
+                        if not parse(entry[0]):
+                            entry = None
+                    except PaperScriptError:
+                        entry = None
+                if entry is None:
+                    self._preserve_corrupt_cache(directory_descriptor, leaf, before.st_size, raw)
+            if cache_identity(before) == cache_identity(cache_leaf_stat(directory_descriptor, leaf)):
+                atomic_write_cache_text(directory_descriptor, leaf, content)
+        except (OSError, PaperScriptError, ValueError, RecursionError):
+            # A cache miss or a failed diagnostic write must not discard a good live response.
+            if self.debug_http:
+                self._log_http("Skipped metadata cache refresh. Check cache permissions and diagnostic history.")
         finally:
             os.close(directory_descriptor)
 
@@ -1354,7 +1444,7 @@ class PaperAPI:
         data = parse(raw)
         self.used_live_metadata = True
         if data:
-            self._save_cache(label, raw)
+            self._save_cache(label, raw, parse=parse)
         return data
 
     def get_project_versions(self, *, use_cache: bool = True) -> list[dict[str, Any]]:
@@ -1730,18 +1820,21 @@ class PaperScriptApp:
             raise PaperScriptError(
                 f"PaperScript runtime path must be a directory, not {self.runtime_dir}."
             )
-        read_only = args.offline or args.command == "doctor" or (args.command == "init" and args.dry_run)
-        if (args.offline or args.command == "doctor") and not self.server_dir.is_dir():
+        json_status = getattr(args, "status_view", None) == "json"
+        # Online JSON can refresh metadata but never initializes or migrates server files.
+        diagnostics = args.offline or args.command == "doctor" or json_status
+        read_only = diagnostics or (args.command == "init" and args.dry_run)
+        if diagnostics and not self.server_dir.is_dir():
             raise PaperScriptError(f"Server directory does not exist or is not a directory: {self.server_dir}")
         self.config_error = self.state_error = None
         try:
             self.config = self._load_config(persist=not read_only)
         except PaperScriptError as error:
             if args.command != "doctor":
-                raise
+                raise InvalidConfig(str(error)) from error
             self.config_error = str(error)
             self.config = dict(DEFAULT_CONFIG)
-        self.quiet_mode = bool(args.quiet or self.config.get("quiet"))
+        self.quiet_mode = bool(json_status or args.quiet or self.config.get("quiet"))
         self.no_color = bool(args.no_color or self.config.get("no_color"))
         self.color_theme_name = self.config["color_theme"].lower()
         self.force_color = args.color or (self.color_theme_name == "pastel" and not self.no_color)
@@ -1771,7 +1864,7 @@ class PaperScriptApp:
         try:
             self.state = self._load_json(self.state_path)
         except PaperScriptError as error:
-            if args.command != "doctor":
+            if args.command != "doctor" and not json_status:
                 raise
             self.state_error = str(error)
             self.state = {}
@@ -2031,11 +2124,7 @@ class PaperScriptApp:
                 )
         for key, minimum in NUMBER_CONFIG_MINIMUMS.items():
             value = config.get(key)
-            if (
-                type(value) not in {int, float}
-                or not math.isfinite(float(value))
-                or value < minimum
-            ):
+            if type(value) not in {int, float} or not minimum <= value <= sys.float_info.max:
                 raise PaperScriptError(
                     f"Config key {key!r} must be a number of at least {minimum:g}; "
                     "PaperScript left config.json unchanged."
@@ -2236,7 +2325,7 @@ class PaperScriptApp:
 
         try:
             build_number = int(build)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
 
         return JarInfo(path, str(version), build_number)
@@ -3804,11 +3893,30 @@ class PaperScriptApp:
         finally:
             os.close(descriptor)
 
+    def launch_issues(self, jars: LocalJars, configured: str | None) -> list[str]:
+        issues = []
+        if not jars.launcher and self.last_launched_jar_marker_path.exists():
+            issues.append("invalid_marker")
+        if len(jars.candidates) > 1:
+            issues.append("ambiguous_launch")
+        selected = jars.launcher or jars.newest
+        if selected and configured and configured.casefold() != selected.version.casefold():
+            issues.append("launcher_version")
+        return issues
+
+    def recorded_status(self, recorded: Path | None) -> tuple[str | None, bool | None]:
+        if self.state_error:
+            raise PaperScriptError(self.state_error)
+        checksums = self.recorded_checksums()
+        if not recorded or not checksums:
+            return None, None
+        digest = self.local_jar_digest(recorded)
+        return digest, all(digest == checksum for checksum in checksums)
+
     def show_local_status(self, jars: LocalJars, view: str) -> bool:
         """Print local facts first and flag issues that should take priority over update advice."""
         compact = view == "compact"
         width = 16 if compact else 22
-        needs_attention = len(jars.candidates) > 1
         server = str(self.server_dir)
         if self.server_name:
             server = f"{self.server_name} ({server})"
@@ -3830,12 +3938,12 @@ class PaperScriptApp:
             last += " (legacy name)"
         self.logger.kv("Last launched", last, width=width, tone="value" if launcher else "warning")
         configured = self.launcher_settings().version
-        if launcher and configured and configured.casefold() != launcher.version.casefold():
+        issues = self.launch_issues(jars, configured)
+        needs_attention = bool(issues)
+        if launcher and "launcher_version" in issues:
             self.logger.kv("Next launch", f"check launcher (now {configured}, marker {launcher.version})", width=width, tone="warning")
-            needs_attention = True
-        elif not launcher and configured and jars.newest and jars.newest.version.casefold() != configured.casefold():
+        elif "launcher_version" in issues:
             self.logger.kv("Next launch", f"unknown (no marker, launcher targets {configured})", width=width, tone="warning")
-            needs_attention = True
         elif jars.next_jar:
             note = "pending next manual start" if jars.pending else "same as last launch"
             self.logger.kv("Next launch", f"{jars.next_jar.path.name} ({note})", width=width,
@@ -3847,7 +3955,6 @@ class PaperScriptApp:
             self.logger.kv("Next launch", f"{launcher.path.name} (legacy fallback)", width=width, tone="warning")
         else:
             self.logger.kv("Next launch", "unknown until the launcher records a selection", width=width, tone="warning")
-            needs_attention = self.last_launched_jar_marker_path.exists()
 
         newest = jars.newest
         if not launcher or (newest and newest.version != launcher.version):
@@ -3856,10 +3963,8 @@ class PaperScriptApp:
         if not compact:
             try:
                 recorded = self.recorded_jar_path()
-                checksums = self.recorded_checksums()
-                if recorded and checksums:
-                    digest = self.local_jar_digest(recorded)
-                    matches = all(digest == checksum for checksum in checksums)
+                digest, matches = self.recorded_status(recorded)
+                if recorded and matches is not None:
                     needs_attention |= not matches
                     result = "match" if matches else "MISMATCH"
                     self.logger.kv("Recorded SHA-256", f"{result} ({recorded.name})", width=width,
@@ -4063,6 +4168,82 @@ class PaperScriptApp:
         self.logger.kv("Update status", "unknown until an online check succeeds", width=width, tone="warning")
         if needs_attention and self.should_show_command_hints():
             self.logger.kv("Next step", f"{self.command_prefix} doctor --offline", width=width, tone="hint")
+
+    def run_status_json(self) -> int:
+        """Report the summary comparison without rendering logs, hints or exception details."""
+        def jar(item: JarInfo | LauncherJarSelection | None) -> dict | None:
+            if item is None:
+                return None
+            return {"name": item.path.name, "version": item.version,
+                    "build": None if item.build == -1 else item.build}
+
+        def release(item: BuildInfo | None) -> dict | None:
+            if item is None:
+                return None
+            return {"version": item.version, "build": item.build_id, "channel": item.channel}
+
+        jars = self.local_jars()
+        current = self.status_basis(jars)
+        configured = self.launcher_settings().version
+        issues = self.launch_issues(jars, configured)
+        predicted = None if issues else jars.next_jar or jars.launcher
+        recorded = None
+        try:
+            recorded = self.recorded_jar_path()
+            _, matches = self.recorded_status(recorded)
+            checksum = "unrecorded" if matches is None else "match" if matches else "mismatch"
+            if matches is False:
+                issues.append("checksum_mismatch")
+        except (PaperScriptError, OSError):
+            checksum = "unavailable"
+            issues.append("invalid_state")
+
+        pids = None
+        if self.auto_detect_server_by_port or self.fallback_process_detection:
+            pids = [pid for pid, _ in self.detect_running_server_processes()]
+        channel = self.check_latest_channel_only
+        local = {
+            "server_dir": str(self.server_dir), "server_name": self.server_name,
+            "process_ids": pids, "channel": channel,
+            "allow_same_version_build_upgrade": self.allow_same_version_build_upgrade,
+            "launcher_version": configured, "last_launched": jar(jars.launcher),
+            "next_launch": jar(predicted), "pending": jars.pending if predicted else None,
+            "newest": jar(jars.newest), "basis": jar(current),
+            "recorded_jar": recorded.name if recorded else None, "checksum": checksum, "issues": issues,
+        }
+
+        comparison = None
+        if not self.args.offline:
+            try:
+                comparison = self.status_releases(current, compact=False)
+            except PaperScriptError:
+                # Discard partial answers. History must never decide the outcome.
+                pass
+        last_known = None
+        age = None
+        if comparison:
+            age = self.api.oldest_cache_age
+            source = "live"
+            if age is not None:
+                source = "mixed" if self.api.used_live_metadata else "cache"
+            outcome = comparison.outcome(current, jars.pending, self.allow_same_version_build_upgrade)
+        else:
+            source = "offline" if self.args.offline else "unavailable"
+            outcome = "degraded"
+            history = self.api.last_known_build(current.version, channel) if current else None
+            if history:
+                build, seconds = history
+                last_known = {"release": release(build), "age_seconds": int(seconds),
+                              "stale": seconds > self.metadata_cache_ttl_seconds}
+        releases = {
+            "source": source, "oldest_cache_age_seconds": int(age) if age is not None else None,
+            "stable": release(comparison.stable) if comparison else None,
+            "latest": release(comparison.latest) if comparison else None,
+            "family": release(comparison.family) if comparison else None,
+            "preview": release(comparison.preview) if comparison else None,
+            "last_known": last_known,
+        }
+        return emit_status_json("mismatch" if issues else outcome, local, releases)
 
     def run_status(self) -> None:
         view = self.effective_status_view()
@@ -4927,6 +5108,8 @@ def build_parser() -> argparse.ArgumentParser:
     status_parser.add_argument("--offline", action="store_true", default=argparse.SUPPRESS,
                                help="Use local files only. Do not write to the server directory.")
     views = status_parser.add_mutually_exclusive_group()
+    views.add_argument("--json", dest="status_view", action="store_const", const="json",
+                       help="Emit one versioned JSON report with outcome-specific exit codes.")
     views.add_argument("--summary", dest="status_view", action="store_const", const="summary",
                        help="Show the launch plan, release information and recommended action.")
     views.add_argument("--compact", dest="status_view", action="store_const", const="compact",
@@ -5104,12 +5287,15 @@ def main() -> int:
     if args.offline and args.command not in {"status", "doctor"}:
         parser.error("--offline is only available with status and doctor.")
 
+    json_status = args.command == "status" and args.status_view == "json"
     app = None
     try:
         app = PaperScriptApp(args)
         if args.command == "update":
             app.run_update()
         elif args.command == "status":
+            if json_status:
+                return app.run_status_json()
             app.run_status()
         elif args.command == "doctor":
             return app.run_doctor()
@@ -5141,9 +5327,13 @@ def main() -> int:
             return 1
         return 0
     except KeyboardInterrupt:
+        if json_status:
+            return emit_status_json("interrupted")
         print("\nCancelled.")
         return 130
     except (PaperScriptError, OSError) as error:
+        if json_status:
+            return emit_status_json("invalid_config" if isinstance(error, InvalidConfig) else "error")
         prefix = "[FAIL] Setup" if args.command == "doctor" else "Error"
         no_color = app.no_color if app else args.no_color
         force_color = app.force_color if app else args.color

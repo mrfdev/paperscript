@@ -229,6 +229,7 @@ Examples:
 | `./paperscript.sh status --summary` | Server, process, update channel, launch plan, recorded checksum, releases and a suggested next step. |
 | `./paperscript.sh status --compact` | Launch plan and update result. Looks up just the selected family when known and skips hashing, the release list and storage details. |
 | `./paperscript.sh status --full` | Adds paths, server port, tmux, full digests, channels, retention, archive counts, cache settings and command hints. |
+| `./paperscript.sh status --json` | [Versioned JSON and exit codes](#machine-readable-status) for scripts. Add `--offline` to skip network requests and all writes. |
 
 For example, the launcher last selected 26.3 build 270. You staged build 278 and also downloaded a newer preview in another family. The marker keeps the next launch prediction on 26.3.
 
@@ -254,7 +255,46 @@ The prediction uses the highest numeric build for the version in `paperscript/la
 
 Normal `status` can use recent metadata for 300 seconds by default. **Release data** identifies live responses and the age of cached data. If a lookup fails, the local report remains available. In offline mode or after a failed lookup, **Last known** shows a previously cached build for the selected version and update channel when available. Expired entries are marked `stale cache`. **Update status** stays `unknown`, even when the cached number matches the local JAR.
 
-A successful local report exits `0`, including during an outage. Use `doctor` for a live connectivity check with a failing exit code. Staging and `verify` always require fresh metadata. Only `status` and `doctor` accept `--offline`.
+A successful human-readable local report exits `0`, including during an outage. Use `doctor` for a live connectivity check with a failing exit code. Staging and `verify` always require fresh metadata. Only `status` and `doctor` accept `--offline`.
+
+#### Machine-readable status
+
+`status --json` prints one JSON object on stdout, even with `--quiet`, `--debug-http` or `--color`. It selects the summary comparison independently of the saved text view. Use it alone or with global options. Combining it with `--compact`, `--summary` or `--full` is a usage error. **`cleanup --json` still selects config and state files for deletion.**
+
+Capture the exit code before piping the report to another program. This example also works in a shell with `set -e`.
+
+```bash
+code=0
+report=$(./paperscript.sh status --json --offline) || code=$?
+printf 'PaperScript exit %s\n' "$code"
+printf '%s\n' "$report" | python3 -m json.tool
+```
+
+Only `status --json` uses these outcome codes. Codes 10–12 describe normal decisions. Status never stages a JAR or launches a server.
+
+| Exit | `outcome` | Meaning |
+| ---: | --- | --- |
+| 0 | `current` | The comparison build matches the selected channel and no different next launch is known. |
+| 10 | `update_available` | An allowed newer build exists in the selected family, or a first install is available. |
+| 11 | `staged` | The latest matching build is already present and differs from the last launch. It takes effect on manual start. |
+| 12 | `no_op` | No matching channel build, local build ahead, or same-version upgrades disabled for a newer build. |
+| 20 | `mismatch` | A local issue needs attention. Inspect `local.issues` and run `doctor --offline`. |
+| 21 | `degraded` | Explicit offline mode or incomplete release lookup. The comparison is unknown. |
+| 22 | `invalid_config` | PaperScript could not load or validate `config.json`. |
+| 1 | `error` | Other local setup or I/O error, such as a missing server directory. |
+| 130 | `interrupted` | The command caught a keyboard interrupt. |
+
+Invalid CLI syntax exits `2` with usage text on stderr. Once setup succeeds, a local mismatch takes priority over an outage. A complete comparison checks for a newer eligible build before returning `staged`. Read `local.pending` separately to see whether a manual start would select a different JAR. A newer Minecraft family alone never triggers an upgrade.
+
+**Schema version 1** has five top-level fields. Check the integer `schema_version` before using the report and ignore unknown fields. `outcome` is a string and `exit_code` is the integer returned to the shell. The `local` and `releases` objects are both `null` for exits 1, 22 and 130. Unavailable individual values are `null`.
+
+- `local` includes `server_dir`, optional `server_name`, `channel`, `allow_same_version_build_upgrade`, `launcher_version` and `process_ids` (integer list, empty if none detected, `null` if disabled). Process arguments are omitted.
+- `local.last_launched`, `next_launch`, `newest` and `basis` use the shape `{"name":"Paper-26.3-278.jar","version":"26.3","build":278}`. A legacy build can be unknown. `basis` identifies the JAR used for comparison. Missing or conflicting launch information leaves `next_launch` and the boolean `pending` unknown.
+- `local.recorded_jar` names the file checked against saved digests. `checksum` is `match`, `mismatch`, `unrecorded` or `unavailable`. The `issues` array can contain `invalid_marker`, `ambiguous_launch`, `launcher_version`, `invalid_state` or `checksum_mismatch`. A missing first-launch marker or unrecorded digest alone is allowed. Use `verify` for fresh artifact verification.
+- `releases.source` is `live`, `cache`, `mixed`, `offline` or `unavailable`. `oldest_cache_age_seconds` is the age in whole seconds of the oldest entry used in a completed comparison.
+- `releases.stable`, `latest` (configured channel across families), `family` (configured channel for `basis`) and `preview` use the shape `{"version":"26.3","build":278,"channel":"STABLE"}`. All four are `null` offline or after a failed lookup. Only then can `last_known` contain a historical `release`, integer `age_seconds` and boolean `stale`. History never determines an update outcome.
+
+JSON status requires an existing server directory. It leaves config, logs, state and JARs untouched. Online lookups may refresh metadata unless you pass `--no-metadata-cache`.
 
 ### `doctor`
 
@@ -413,6 +453,8 @@ Notes:
 - Use `./paperscript.sh --force update` to re-download the current latest build on the configured update channel.
 - Use `./paperscript.sh --force download --version <version> --build <build>` to re-download one exact build.
 
+If staging stops before publication, retry the same download after resolving the cause. If the verified JAR appeared but `state.json` still names the previous build, review `status --offline` before restarting. The launcher can already select the new file. Use the exact `--force download` command above to recheck the published JAR and record its state without replacing it. A checksum mismatch requires investigation.
+
 ### `cleanup`
 
 Removes selected local runtime files and caches, or explicitly reconciles versioned JARs in the server root.
@@ -439,7 +481,7 @@ Targets:
 - `--all`
   Clean downloads, legacy top-level backups, metadata cache, `__pycache__`, logs, and JSON state/config together. It never implies `--server-jars` and preserves `backups/jars/`.
 - `--metadata-cache`
-  Delete cached Paper API metadata in `cache/`
+  Delete cached Paper API metadata and its corrupt-entry history in `cache/`
 - `--pycache`
   Delete Python `__pycache__/` folders under the target server's `paperscript/` directory
 - `--logs`
@@ -545,7 +587,7 @@ If a terminal shows plain text, try `--color` for one run. It overrides `NO_COLO
 - `--dry-run`
   Preview downloads, moves and archive deletions without changing JARs. These previews can write runtime files. `init --dry-run` previews setup without any writes.
 - `--quiet`
-  Suppress normal console output. `doctor`, `status --offline` and `init --dry-run` skip the activity log entirely.
+  Suppress normal console output. `status --json` still emits its report. `doctor`, `status --offline`, `status --json` and `init --dry-run` skip the activity log entirely.
 - `--color`, `--no-color`
   Enable or disable [terminal colors](#terminal-colors) for one command.
 
@@ -629,6 +671,8 @@ Normal online `status` can create runtime directories, update config, log output
   Legacy/diagnostic download workspace; active staging uses one private hidden temp inode in the server root so publication stays on the same filesystem
 - `paperscript/cache/`
   Cached Paper API metadata used only to speed up discovery and read-only checks. PaperScript rejects unsafe cache directories and leaves, binds cache I/O to an opened directory descriptor, and freshly recomputes the requested staging policy.
+  Before replacing a corrupt entry with a validated response, PaperScript saves a diagnostic sample in `corrupt-cache.json` in the configured cache directory. This owner-only file (mode `0600`) keeps the last four samples within 96 KiB. Each entry records `leaf`, UTC `saved_at`, original byte `size` and `prefix_base64` for the first 16 KiB. Treat samples as private, untrusted data. Entries over 8 MiB are rejected as oversized. Valid expired metadata rotates normally without a sample.
+  If the diagnostic file is unsafe or cannot be saved, the corrupt entry stays in place and the validated response is still available to the command. Offline checks and failed requests leave the affected entry alone. Copy the history elsewhere before `cleanup --metadata-cache` or `cleanup --all` if you need to keep it.
 - `paperscript/backups/jars/<version>/`
   Bounded archive of older exact numeric Paper builds moved out of the server root
 - `paperscript/locks/`
@@ -915,6 +959,8 @@ The drift checks compare the documented config with the runtime defaults and tra
 
 The suite checks all status views, timeouts, expired or malformed cache entries, offline operation and read-only `doctor` checks. It exercises missing tools, bad settings, changed JARs and low disk space in disposable directories. It also checks quoted command hints, setup previews, release channels, fresh API authorization, checksums, terminal output, atomic writes, download limits, JAR validation, locks, retention and rollback. Launcher tests use a disposable fake `java` executable and never start a real server.
 
+`tests/test_offline_reliability.py` drives the CLI with mocked HTTP responses and tiny fabricated JARs. It checks JSON outcomes and cache recovery, interrupts downloads before and after publication, overlaps staging commands and injects checksum, metadata and disk-full failures. Recovery checks compare the bytes and inodes of the launcher marker, active JAR, backups and prior state, then retry staging. No test fills the disk.
+
 Run the opt-in live PaperMC smoke test:
 
 ```bash
@@ -937,9 +983,7 @@ PaperScript keeps a live local todo file at [paperscript/todo.log](./paperscript
 
 Current completed production foundations include manual non-disruptive transactional staging, fresh staging-policy authorization, descriptor-bound private atomic metadata-cache writes, terminal-safe dynamic output, per-server locking, atomic no-overwrite publication/state, bounded JAR retention, and latest-build launcher selection with an active marker. Remaining queued ideas include:
 
-- corrupt-cache preservation and diagnostics
 - manual review/application of the launcher diff to the canonical `1MB-minecraft.sh`
-- machine-readable status and more granular exit codes
 - review of the Codex Security report's Security Objectives and Assumptions sections
 - broader failure-injection, CLI integration, and launcher compatibility tests
 
